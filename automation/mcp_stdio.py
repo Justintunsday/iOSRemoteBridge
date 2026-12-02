@@ -1,7 +1,9 @@
 """Dependency-free MCP stdio entry point for Python 3.9+, including iOS hosts."""
 import argparse
+from functools import partial
 import json
 import sys
+from .client import BridgeClient
 from .mcp_tools import DeviceAdapter as Adapter, TOOLS, screen_image
 
 VERSIONS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"}
@@ -95,8 +97,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True)
     parser.add_argument("--control", action="store_true")
+    parser.add_argument("--mobile-use", action="store_true",
+                        help="require the dedicated OpenCode pairing and service identity")
     args = parser.parse_args()
-    Server(Adapter(args.config, args.control)).serve(sys.stdin.buffer, sys.stdout.buffer)
+    factory = partial(BridgeClient, mobile_use=True) if args.mobile_use else None
+    Server(Adapter(args.config, args.control, factory=factory)).serve(sys.stdin.buffer, sys.stdout.buffer)
 
 
 if __name__ == "__main__":

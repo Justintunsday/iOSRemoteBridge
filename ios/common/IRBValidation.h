@@ -51,3 +51,15 @@ static inline BOOL IRBValidateRequest(NSDictionary *r,BOOL internal) {
     if(r[@"bundle_id"]&&(![r[@"bundle_id"] isKindOfClass:NSString.class]||[r[@"bundle_id"] length]<1||[r[@"bundle_id"] length]>255)) return NO;
     return YES;
 }
+
+static inline BOOL IRBValidateMobileUseRequest(NSDictionary *request) {
+    if(!IRBValidateRequest(request,NO)) return NO;
+    static NSSet<NSString *> *operations;
+    static dispatch_once_t once;
+    dispatch_once(&once,^{ operations=[NSSet setWithArray:@[
+        @"get_device_info",@"get_screen_frame",@"get_orientation",@"get_connection_status",
+        @"get_performance_stats",@"disconnect",@"tap",@"double_tap",@"long_press",@"swipe",
+        @"type_text",@"insert_text",@"press_home",@"launch_app"
+    ]]; });
+    return [operations containsObject:request[@"op"]];
+}

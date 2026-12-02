@@ -1,8 +1,9 @@
 #import <Foundation/Foundation.h>
 #import "../../shared/irb_protocol.h"
 #include <time.h>
-#define IRB_DIRECTORY @"/var/jb/var/mobile/Library/iOSRemoteBridge"
+#define IRB_DIRECTORY @"/var/jb/var/mobile/Library/iOSRemoteBridgeOpenCode"
 #define IRB_SOCKET IRB_DIRECTORY @"/bridge.sock"
+#define IRB_SERVICE @"opencode-mobile-use"
 static inline uint64_t IRBNow(void) {
     return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1000;
 }

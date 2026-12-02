@@ -12,11 +12,13 @@ import time
 from pathlib import Path
 from . import protocol as wire
 
+MOBILE_USE_SERVICE = "opencode-mobile-use"
+
 class BridgeError(RuntimeError):
     pass
 
 class BridgeClient:
-    def __init__(self, config, *, control=False, fps=30, timeout=60, video_window=3):
+    def __init__(self, config, *, control=False, fps=30, timeout=60, video_window=3, mobile_use=False):
         if isinstance(config, (str, Path)):
             config = json.loads(Path(config).read_text(encoding="utf-8"))
         self.config = dict(config)
@@ -28,9 +30,12 @@ class BridgeClient:
         port = config.get("port", 7443)
         if type(port) is not int or not 1024 <= port <= 65535:
             raise ValueError("port must be 1024..65535")
+        if mobile_use and (config.get("service") != MOBILE_USE_SERVICE or port == 7443):
+            raise ValueError("OpenCode mobile-use requires its own pairing file and a dedicated port")
         if fps not in (30, 60): raise ValueError("fps must be 30 or 60")
         if type(video_window) is not int or video_window not in (1, 2, 3): raise ValueError("video_window must be 1, 2 or 3")
         self.video_window = video_window
+        self.mobile_use = mobile_use
         self.control, self.fps, self.timeout = control, fps, timeout
         self.sock = None
         self._sequence = self._rx = self._request = 0
@@ -53,10 +58,8 @@ class BridgeClient:
         # Trust is the mandatory exact certificate pin, checked before AUTH.
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE
-        raw = socket.create_connection((self.config["host"], self.config.get("port", 7443)), timeout=10)
-        raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         try:
-            self.sock = context.wrap_socket(raw, server_hostname=self.config["host"])
+            self.sock = self._open_tls(context)
             pin = hashlib.sha256(self.sock.getpeercert(binary_form=True)).hexdigest()
             if not hmac.compare_digest(pin, self.config["certificate_sha256"].lower()):
                 raise BridgeError("server certificate pin mismatch; no credentials sent")
@@ -72,13 +75,28 @@ class BridgeClient:
                 except queue.Empty as exc: raise BridgeError("device session startup timed out") from exc
                 if isinstance(event, Exception): raise event
                 if event.get("event") == "authorized":
-                    self.device = event["device"]
+                    device = event["device"]
+                    if self.mobile_use and (not isinstance(device, dict) or device.get("service") != MOBILE_USE_SERVICE):
+                        raise BridgeError("paired endpoint did not identify as the OpenCode mobile-use service")
+                    self.device = device
                     return self
                 if event.get("event") == "error": raise BridgeError(event.get("error", "device error"))
         except BaseException:
             self.close()
-            raw.close()
             raise
+
+    def _open_tls(self, context):
+        host = self.config["host"]
+        address = (host, self.config.get("port", 7443))
+        for attempt in range(2):
+            try:
+                with socket.create_connection(address, timeout=10) as raw:
+                    raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    return context.wrap_socket(raw, server_hostname=host)
+            except (ConnectionResetError, ssl.SSLEOFError):
+                # The daemon has a two-second cooldown after a connection ends.
+                if attempt or self._stop.wait(3):
+                    raise
 
     def _send(self, kind, obj=None, *, pts=0):
         payload = b"" if obj is None else json.dumps(obj, separators=(",", ":"), allow_nan=False).encode()

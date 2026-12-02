@@ -46,38 +46,56 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          dpkg-deb --info ios/packages/*.deb | tee build-logs/package-info.txt
-          dpkg-deb --contents ios/packages/*.deb | tee build-logs/package-files.txt
-          grep -q 'var/jb/usr/bin/iosremotebridged' build-logs/package-files.txt
-          grep -q 'var/jb/Library/MobileSubstrate/DynamicLibraries/IRBSpringBoard.dylib' build-logs/package-files.txt
-          grep -q 'var/jb/usr/lib/iosremotebridge/automation/mcp_stdio.py' build-logs/package-files.txt
-          grep -q 'var/jb/usr/lib/iosremotebridge/skills/ios-computer-use/SKILL.md' build-logs/package-files.txt
-          grep -q 'var/jb/usr/lib/iosremotebridge/skills/ios-computer-use/references/backend.md' build-logs/package-files.txt
-          dpkg-deb --extract ios/packages/*.deb extracted-package
+          packages=(ios/packages/*.deb)
+          test "${#packages[@]}" = 1
+          package="${packages[0]}"
+          test "$(dpkg-deb -f "$package" Package)" = io.github.justintunsday.iosremotebridge.opencode
+          dpkg-deb --info "$package" | tee build-logs/package-info.txt
+          dpkg-deb --contents "$package" | tee build-logs/package-files.txt
+          dpkg-deb --extract "$package" extracted-package
           python3 -S - <<'PY'
-          import json, pathlib, subprocess, sys
-          root = pathlib.Path('extracted-package/var/jb/usr/lib/iosremotebridge').resolve()
-          assert root.is_dir(), 'Python backend missing from the rootless install path'
-          assert (root / 'skills/ios-computer-use/SKILL.md').read_text().startswith('---\nname: ios-computer-use\n')
-          assert not pathlib.Path('extracted-package/var/jb/var/jb').exists(), 'Duplicated rootless prefix'
+          import json, pathlib, plistlib, subprocess, sys
+          base = pathlib.Path('extracted-package/var/jb').resolve()
+          root = base / 'usr/lib/iosremotebridge-opencode'
+          package = 'io.github.justintunsday.iosremotebridge.opencode'
+          job = plistlib.loads((base / f'Library/LaunchDaemons/{package}.plist').read_bytes())
+          assert job['Label'] == package
+          assert (base / 'usr/bin/iosremotebridge-opencoded').is_file()
+          assert (base / 'Library/MobileSubstrate/DynamicLibraries/IRBOpenCodeSpringBoard.plist').is_file()
+          assert (root / 'skills/mobile-use/SKILL.md').read_text().startswith('---\nname: mobile-use\n')
+          assert (root / 'skills/mobile-use/references/backend.md').is_file()
+          for path in ('usr/bin/iosremotebridged', 'usr/lib/iosremotebridge', 'usr/share/doc/iosremotebridge',
+                       'Library/LaunchDaemons/io.github.justintunsday.iosremotebridge.plist',
+                       'Library/MobileSubstrate/DynamicLibraries/IRBSpringBoard.plist',
+                       'Library/MobileSubstrate/DynamicLibraries/IRBSpringBoard.dylib', 'var/jb'):
+              assert not (base / path).exists(), f'Overlapping package path: {path}'
           messages = [
               {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {'protocolVersion': '2025-11-25'}},
               {'jsonrpc': '2.0', 'method': 'notifications/initialized'},
               {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'},
           ]
-          p = subprocess.run([sys.executable, '-S', '-m', 'automation.mcp_stdio', '--config', 'absent.json'],
+          p = subprocess.run([sys.executable, '-S', '-m', 'automation.mcp_stdio', '--mobile-use', '--config', 'absent.json'],
                              cwd=root, input='\n'.join(json.dumps(m) for m in messages)+'\n',
                              capture_output=True, text=True, timeout=10, check=True)
           assert len(json.loads(p.stdout.splitlines()[1])['result']['tools']) == 14
           PY
-          lipo -info extracted-package/var/jb/usr/bin/iosremotebridged | tee build-logs/daemon-architectures.txt
-          lipo -info extracted-package/var/jb/Library/MobileSubstrate/DynamicLibraries/IRBSpringBoard.dylib | tee build-logs/bridge-architectures.txt
+          dylib=extracted-package/var/jb/Library/MobileSubstrate/DynamicLibraries/IRBOpenCodeSpringBoard.dylib
+          lipo -info extracted-package/var/jb/usr/bin/iosremotebridge-opencoded | tee build-logs/daemon-architectures.txt
+          lipo -info "$dylib" | tee build-logs/bridge-architectures.txt
           grep -q 'arm64e' build-logs/bridge-architectures.txt
-          otool -L extracted-package/var/jb/Library/MobileSubstrate/DynamicLibraries/IRBSpringBoard.dylib | tee build-logs/bridge-linkage.txt
+          otool -L "$dylib" | tee build-logs/bridge-linkage.txt
+          strings -a "$dylib" > build-logs/bridge-strings.txt
+          for class in Bridge Capture Input LocalPeer; do
+            grep -Fxq "IRBOpenCode$class" build-logs/bridge-strings.txt
+            if grep -Fxq "IRB$class" build-logs/bridge-strings.txt; then
+              echo "SpringBoard class overlaps with main: IRB$class" >&2
+              exit 1
+            fi
+          done
       - uses: actions/upload-artifact@v4
         if: success()
         with:
-          name: ios-rootless-deb
+          name: ios-opencode-mobile-use-rootless-deb
           path: ios/packages/*.deb
           if-no-files-found: error
       - uses: actions/upload-artifact@v4

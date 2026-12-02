@@ -22,7 +22,7 @@ TOOLS = [
     tool("get_screen_frame", "View a current JPEG screen image before selecting an action."),
     tool("get_orientation", "Read natural-portrait capture dimensions and orientation."),
     tool("get_connection_status", "Read this adapter's status without connecting to the phone."),
-    tool("get_performance_stats", "Read capture/encode/ack/thermal telemetry; not glass-to-glass latency."),
+    tool("get_performance_stats", "Read capture, JPEG encoding and thermal telemetry."),
     tool("tap", "Tap a point observed in the latest image; inspect a fresh image afterwards.",
          {"x": COORD, "y": COORD}, ["x", "y"], False),
     tool("double_tap", "Double tap an observed point, then inspect a fresh image.",
@@ -117,6 +117,8 @@ class DeviceAdapter:
                         "device": getattr(self.client, "device", None), "input_requested": self.control}
             if not CATALOG[name]["annotations"]["readOnlyHint"] and not self.control:
                 raise ValueError("input disabled; this adapter requires --control")
+            if getattr(self.client, "error", None):
+                self.close()
             if self.client is None:
                 factory = self.factory
                 if factory is None:

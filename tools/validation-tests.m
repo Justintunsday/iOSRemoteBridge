@@ -20,6 +20,11 @@ int main(void) { @autoreleasepool {
     require(IRBValidateRequest(@{@"op":@"mouse_delta",@"id":@1,@"dx":@-32767,@"dy":@32767,@"buttons":@31,@"wheel":@-127},NO));
     require(IRBValidateRequest(@{@"op":@"configure",@"id":@0,@"bitrate":@1000000},YES));
     require(!IRBValidateRequest(@{@"op":@"configure",@"id":@0,@"bitrate":@1000000},NO));
+    require(IRBValidateMobileUseRequest(@{@"op":@"get_screen_frame",@"id":@1}));
+    require(IRBValidateMobileUseRequest(@{@"op":@"insert_text",@"id":@1,@"text":@"你好 😀"}));
+    require(!IRBValidateMobileUseRequest(@{@"op":@"configure",@"id":@1,@"bitrate":@1000000}));
+    require(!IRBValidateMobileUseRequest(@{@"op":@"keyboard_mode",@"id":@1,@"enabled":@YES}));
+    require(!IRBValidateMobileUseRequest(@{@"op":@"touch",@"id":@1,@"x":@.5,@"y":@.5,@"finger":@0,@"phase":@0}));
     NSArray *bad=@[
         @{@"op":@"tap",@"id":@1,@"x":NSNull.null,@"y":@.3},
         @{@"op":@"tap",@"id":@1,@"x":@[],@"y":@.3},

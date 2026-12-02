@@ -31,5 +31,6 @@ __pycache__/
 credentials/
 device-config.json
 client-config.json
+/opencode.jsonc
 .env*
 !.env.example

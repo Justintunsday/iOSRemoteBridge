@@ -1,8 +1,8 @@
-Package: io.github.justintunsday.iosremotebridge
-Name: iOSRemoteBridge
+Package: io.github.justintunsday.iosremotebridge.opencode
+Name: iOSRemoteBridge for OpenCode
 Version: 0.1.0~dev
 Architecture: iphoneos-arm64
-Description: Experimental owner-approved TLS remote desktop for rootless iOS 16
+Description: Paired iPhone screenshots and input for the OpenCode mobile-use skill
 Maintainer: Justintunsday
 Author: Justintunsday
 Section: Networking

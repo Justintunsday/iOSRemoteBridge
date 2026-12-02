@@ -1,15 +1,18 @@
 """Real loopback TLS test. Simulates the protocol, not iOS private APIs."""
-import hashlib
 import json
 import socket
 import ssl
+import subprocess
 import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from automation import BridgeClient, BridgeError
 from automation import protocol as p
+from automation.client import MOBILE_USE_SERVICE
+from automation.opencode import configuration
 from tools.provision import provision
 
 class TLSTests(unittest.TestCase):
@@ -22,18 +25,26 @@ class TLSTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls): cls.temp.cleanup()
 
-    def server(self):
+    def server(self, *, mobile_use_folder=None, drop_handshake=False):
         listener = socket.socket()
         listener.bind(("127.0.0.1", 0)); listener.listen(1); listener.settimeout(5)
         self.addCleanup(listener.close)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.load_cert_chain(self.folder / "server.crt", self.folder / "server.key")
-        config = json.loads((self.folder / "client-config.json").read_text())
+        folder = mobile_use_folder or self.folder
+        context.load_cert_chain(folder / "server.crt", folder / "server.key")
+        config = json.loads((folder / "client-config.json").read_text())
+        if not mobile_use_folder:
+            config.pop("service")
         config["port"] = listener.getsockname()[1]
         observed = {"auth": False, "error": None, "credit": threading.Event(),
                     "ping": threading.Event(), "deferred": threading.Event(), "credits": []}
         def handle():
             try:
+                if drop_handshake:
+                    dropped, _ = listener.accept()
+                    with dropped:
+                        dropped.settimeout(5)
+                        dropped.recv(4096)
                 raw, _ = listener.accept()
                 with context.wrap_socket(raw, server_side=True) as sock:
                     sock.settimeout(5)
@@ -47,11 +58,14 @@ class TLSTests(unittest.TestCase):
                         # Split both the header and payload across writes.
                         for i in range(0, len(packet), 7): sock.sendall(packet[i:i+7])
                     send(p.RESPONSE, 1, {"event": "authenticated"})
-                    send(p.RESPONSE, 2, {"event": "authorized", "device": {"model": "SIMULATOR"}})
-                    send(p.VIDEO, 3, b"\0\0\0\1fake-frame", 12345)
-                    seq = 3
-                    for offset in range(1, observed["video_window"]):
-                        seq += 1; send(p.VIDEO, seq, b"\0\0\0\1next-frame", 12345+offset)
+                    device = {"model": "SIMULATOR"}
+                    if mobile_use_folder:
+                        device["service"] = MOBILE_USE_SERVICE
+                    send(p.RESPONSE, 2, {"event": "authorized", "device": device})
+                    seq = 2
+                    if not mobile_use_folder:
+                        for offset in range(observed["video_window"]):
+                            seq += 1; send(p.VIDEO, seq, b"\0\0\0\1fake-frame", 12345+offset)
                     while True:
                         h = p.unpack(p.recv_exact(sock, 24)); data = p.recv_exact(sock, h.length)
                         if h.kind == p.CREDIT:
@@ -68,6 +82,9 @@ class TLSTests(unittest.TestCase):
                                 send(p.RESPONSE, seq+1, {"id": request["id"], "ok": True, "result": {}})
                             elif request["op"] == "reject":
                                 send(p.RESPONSE, seq, {"id": request["id"], "ok": False, "error": "owner declined"})
+                            elif request["op"] == "get_screen_frame" and mobile_use_folder:
+                                send(p.RESPONSE, seq, {"id": request["id"], "ok": True, "result":
+                                     {"mime": "image/jpeg", "base64": "/9j/2Q=="}})
                             else:
                                 send(p.RESPONSE, seq, {"id": request["id"], "ok": True, "result": {"echo": request["op"]}})
             except (OSError, EOFError, ValueError) as exc: observed["error"] = type(exc).__name__
@@ -104,6 +121,50 @@ class TLSTests(unittest.TestCase):
         with self.assertRaisesRegex(BridgeError, "pin mismatch"):
             BridgeClient(config, timeout=3).connect()
         self.assertFalse(observed["auth"])
+
+    def test_retries_only_a_dropped_tls_handshake(self):
+        config, observed = self.server(drop_handshake=True)
+        with BridgeClient(config, timeout=5) as client:
+            self.assertTrue(observed["auth"])
+            self.assertEqual(client.request("get_device_info"), {"echo": "get_device_info"})
+
+    def test_opencode_snapshot_disconnect_keeps_viewer_session(self):
+        viewer, viewer_status = self.server()
+        folder = Path(self.temp.name) / "mobile-use"
+        provision("127.0.0.1", folder)
+        mobile_use, mobile_status = self.server(mobile_use_folder=folder)
+        self.assertNotEqual(viewer["certificate_sha256"], mobile_use["certificate_sha256"])
+        self.assertNotEqual(viewer["token"], mobile_use["token"])
+        pairing = folder / "client-config.json"
+        pairing.write_text(json.dumps(mobile_use), encoding="utf-8")
+        server = configuration(pairing)["mcp"]["servers"]["iosremote"]
+        messages = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "get_screen_frame"}},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "disconnect"}},
+        ]
+        with BridgeClient(viewer, timeout=5) as main:
+            self.assertTrue(viewer_status["credit"].wait(2))
+            process = subprocess.run(server["command"], cwd=server["cwd"], text=True, capture_output=True,
+                                     input="\n".join(json.dumps(message) for message in messages) + "\n", timeout=10)
+            self.assertEqual(process.returncode, 0, process.stderr)
+            responses = [json.loads(line) for line in process.stdout.splitlines()]
+            self.assertEqual(responses[1]["result"]["content"], [
+                {"type": "image", "mimeType": "image/jpeg", "data": "/9j/2Q=="}])
+            self.assertFalse(responses[2]["result"]["isError"])
+            self.assertTrue(mobile_status["auth"])
+            self.assertEqual(mobile_status["credits"], [])
+            self.assertEqual(main.request("get_device_info"), {"echo": "get_device_info"})
+
+    def test_opencode_rejects_main_pairing_before_network(self):
+        config = json.loads((self.folder / "client-config.json").read_text())
+        config.pop("service")
+        with patch("socket.create_connection") as connect:
+            for invalid in (config, dict(config, service=MOBILE_USE_SERVICE, port=7443)):
+                with self.assertRaisesRegex(ValueError, "requires its own pairing"):
+                    BridgeClient(invalid, mobile_use=True).connect()
+            connect.assert_not_called()
 
     def test_out_of_order_response_fails_pending_rpc(self):
         config, _ = self.server()
