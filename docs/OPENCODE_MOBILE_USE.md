@@ -28,7 +28,7 @@ SpringBoard 程式庫和 Unix socket。它按需擷取原始直向 JPEG。主分
    sudo launchctl bootstrap system /var/jb/Library/LaunchDaemons/io.github.justintunsday.iosremotebridge.opencode.plist
    ```
 
-4. 首次安裝需 respring 載入新程式庫。這一步會短暫中斷手機上已有的遠控連線。
+4. 安裝或更新 SpringBoard 程式庫後需 respring 載入新版本。這一步會短暫中斷手機上已有的遠控連線。
    載入後，平常可以獨立啟停 OpenCode 的 LaunchDaemon。
 
 ## 設定 OpenCode v2
@@ -53,6 +53,17 @@ opencode
 `python3 -S -m automation.opencode`，以 `--project` 指向實際使用的 OpenCode
 專案目錄，`--config` 指向手機上私人存放的客戶端配對檔。路徑使用絕對值，
 手機端的配對地址仍使用目前有監聽的 Wi-Fi 地址。
+
+## 畫面觀測碼
+
+`get_device_info` 回傳 `observation_supported: true` 時，`get_screen_frame` 的
+JPEG 搭配設備端產生的 16 位小寫十六進位版本。畫面像素在取樣時若有變化，版本就會遞增。
+MCP 將版本放在圖片後的 JSON 文字區塊 `{"observation":"..."}`。
+
+可把畫面版本傳給 `tap`、`double_tap`、`long_press`、`swipe`、`insert_text`
+和 `type_text`。SpringBoard 會在執行輸入前再次取樣。若版本過期，工具回傳
+`stale_observation`，此時請重新截圖並確認目標。取樣發生在截圖與帶觀測碼的輸入前，
+兩次取樣之間出現又消失的變化可能不會被記錄。參數仍為可選，舊設備沿用客戶端的 JPEG 雜湊。
 
 ## 驗證與停止
 

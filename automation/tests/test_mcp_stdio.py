@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import io
 import json
 import unittest
@@ -6,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 from automation.mcp_stdio import Adapter, Server
-from automation.mcp_tools import TOOLS, validate
+from automation.mcp_tools import INPUT_OPS, TOOLS
 from automation.client import BridgeError
 
 
@@ -16,13 +17,14 @@ class Fake:
         self.error = None
         self.calls = []
         self.closed = False
+        self.frame = b'jpeg-fixture'
         self.instances.append(self)
     def connect(self): return self
     def close(self): self.closed = True
     def request(self, name, **args):
         self.calls.append((name, args))
         if name == 'get_screen_frame':
-            return {'mime':'image/jpeg', 'base64':base64.b64encode(b'jpeg-fixture').decode()}
+            return {'mime':'image/jpeg', 'base64':base64.b64encode(self.frame).decode()}
         if name == 'tap': raise BridgeError('outcome unknown')
         return {'state':'completed'}
 
@@ -34,6 +36,10 @@ class StdioTests(unittest.TestCase):
         self.assertTrue({'get_performance_stats', 'double_tap', 'long_press', 'launch_app'} <= names)
         entry = next(entry for entry in TOOLS if entry['name'] == 'disconnect')
         self.assertFalse(entry['annotations']['destructiveHint'])
+        for entry in TOOLS:
+            schema = entry['inputSchema']
+            self.assertEqual('observation' in schema['properties'], entry['name'] in INPUT_OPS)
+            self.assertNotIn('observation', schema['required'])
 
     def test_added_tools_validate_before_connecting(self):
         a, s = self.ready(True)
@@ -85,14 +91,19 @@ class StdioTests(unittest.TestCase):
                     result = await client.call_tool(name, args)
                     self.assertTrue(result.is_error)
                     self.assertIsNone(adapter.client)
+                frame = await client.call_tool('get_screen_frame', {})
+                observation = json.loads(frame.content[1].text)['observation']
+                sample_args = {'bundle_id': 'com.example.fixture', 'observation': observation, 'text': 'sample'}
                 for spec in TOOLS:
                     if spec['name'] in ('disconnect', 'get_connection_status'):
                         continue
-                    args = {name: ('com.example.fixture' if name == 'bundle_id' else 'sample')
-                            if prop['type'] == 'string' else prop.get('default', .5)
+                    args = {name: sample_args.get(name, prop.get('default', .5))
                             for name, prop in spec['inputSchema']['properties'].items()}
                     result = await client.call_tool(spec['name'], args)
                     self.assertEqual(result.is_error, spec['name'] == 'tap', spec['name'])
+                    if spec['name'] in INPUT_OPS:
+                        args.pop('observation')
+                        self.assertEqual(adapter.client.calls[-1], (spec['name'], args))
                 await client.call_tool('disconnect', {})
                 self.assertIsNone(adapter.client)
         asyncio.run(check())
@@ -112,17 +123,87 @@ class StdioTests(unittest.TestCase):
         self.assertTrue(r['isError'])
         self.assertIn('input disabled',r['content'][0]['text'])
         self.assertEqual(Fake.instances,[])
-    def test_image_is_native_mcp_content(self):
+    def test_screen_frame_contains_image_and_observation(self):
         a,s=self.ready()
         r=self.call(s,'get_screen_frame')
         self.assertFalse(r['isError'])
         self.assertEqual(r['content'][0]['type'],'image')
         self.assertEqual(base64.b64decode(r['content'][0]['data']),b'jpeg-fixture')
+        self.assertEqual(r['content'][1]['type'], 'text')
+        digest = hashlib.sha256(b'jpeg-fixture').hexdigest()[:16]
+        self.assertEqual(json.loads(r['content'][1]['text']), {'observation': digest})
+        self.assertEqual(a.observation['hash'], digest)
+
+    def test_stale_observation_never_reaches_device(self):
+        adapter, server = self.ready(True)
+        point = {'x': .5, 'y': .5}
+        result = self.call(server, 'tap', dict(point, observation='0' * 16))
+        self.assertTrue(result['isError'])
+        self.assertEqual(Fake.instances, [])
+
+        frame = self.call(server, 'get_screen_frame')
+        first = json.loads(frame['content'][1]['text'])['observation']
+        self.assertFalse(self.call(server, 'double_tap', dict(point, observation=first))['isError'])
+        self.assertEqual(adapter.client.calls[-1], ('double_tap', point))
+
+        adapter.client.frame = b'changed-jpeg-fixture'
+        frame = self.call(server, 'get_screen_frame')
+        latest = json.loads(frame['content'][1]['text'])['observation']
+        self.assertNotEqual(first, latest)
+        calls = list(adapter.client.calls)
+        result = self.call(server, 'tap', dict(point, observation=first))
+        self.assertTrue(result['isError'])
+        self.assertEqual(result['content'][0]['text'], 'stale observation: capture a new frame')
+        self.assertEqual(adapter.client.calls, calls)
+
+        self.call(server, 'disconnect')
+        self.assertTrue(self.call(server, 'tap', dict(point, observation=latest))['isError'])
+        self.assertEqual(len(Fake.instances), 1)
+
+    def test_device_observation_is_returned_and_stale_input_is_forwarded(self):
+        class DeviceObservation(Fake):
+            device = {'observation_supported': True}
+
+            def request(self, name, **args):
+                if name == 'tap':
+                    self.calls.append((name, args))
+                    if args.get('observation') != self.token:
+                        raise BridgeError('stale_observation')
+                    return {'state': 'completed'}
+                result = super().request(name, **args)
+                if name == 'get_screen_frame':
+                    result['observation'] = self.token
+                return result
+
+            token = '0000000000000001'
+
+        adapter, server = self.ready(True)
+        adapter.factory = DeviceObservation
+        first = self.call(server, 'get_screen_frame')
+        obs = json.loads(first['content'][1]['text'])['observation']
+        self.assertEqual(obs, DeviceObservation.token)
+        point = {'x': .5, 'y': .5, 'observation': obs}
+        self.assertFalse(self.call(server, 'tap', point)['isError'])
+
+        adapter.client.token = '0000000000000002'
+        self.assertFalse(self.call(server, 'get_screen_frame')['isError'])
+        stale = self.call(server, 'tap', point)
+        self.assertTrue(stale['isError'])
+        self.assertEqual(stale['content'][0]['text'], 'stale_observation')
+        self.assertEqual(adapter.client.calls[-1], ('tap', point))
+
+        adapter.client.token = None
+        self.assertTrue(self.call(server, 'get_screen_frame')['isError'])
+
     def test_invalid_arguments_do_not_reach_device(self):
         a,s=self.ready(True)
         for args in [{'x':-1,'y':.5},{'x':True,'y':.5},{'x':float('nan'),'y':.5},{'x':.5,'y':.5,'extra':1},{'x':.5}]:
             self.assertTrue(self.call(s,'tap',args)['isError'])
         self.assertTrue(self.call(s,'type_text',{'text':'中文'})['isError'])
+        for observation in [None, 123, '0' * 15, 'A' * 16, '0' * 16 + '\n']:
+            r = self.call(s, 'tap', {'x': .5, 'y': .5, 'observation': observation})
+            self.assertTrue(r['isError'])
+            self.assertIn('observation', r['content'][0]['text'])
         self.assertEqual(Fake.instances,[])
     def test_duration_default_and_integer_limit(self):
         a,s=self.ready(True)

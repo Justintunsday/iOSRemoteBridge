@@ -1,4 +1,5 @@
 #import <UIKit/UIKit.h>
+#import <CommonCrypto/CommonDigest.h>
 #import <CoreImage/CoreImage.h>
 #import <objc/message.h>
 #import <sys/socket.h>
@@ -11,6 +12,27 @@
 #import "../capture/IRBCapture.h"
 #import "../input/IRBInput.h"
 
+static NSData *frameDigest(CVPixelBufferRef buffer) {
+    if(CVPixelBufferGetPixelFormatType(buffer)!=kCVPixelFormatType_32BGRA||
+       CVPixelBufferLockBaseAddress(buffer,kCVPixelBufferLock_ReadOnly)!=kCVReturnSuccess) return nil;
+    size_t size[]={CVPixelBufferGetWidth(buffer),CVPixelBufferGetHeight(buffer)};
+    size_t rowBytes=size[0]*4,stride=CVPixelBufferGetBytesPerRow(buffer);
+    const uint8_t *row=CVPixelBufferGetBaseAddress(buffer);
+    NSData *result=nil;
+    if(row&&rowBytes&&size[1]&&stride>=rowBytes) {
+        CC_SHA256_CTX context;
+        CC_SHA256_Init(&context);
+        CC_SHA256_Update(&context,size,sizeof(size));
+        // Alignment padding is not part of the displayed image.
+        for(size_t y=0;y<size[1];++y) CC_SHA256_Update(&context,row+y*stride,(CC_LONG)rowBytes);
+        uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256_Final(digest,&context);
+        result=[NSData dataWithBytes:digest length:sizeof(digest)];
+    }
+    CVPixelBufferUnlockBaseAddress(buffer,kCVPixelBufferLock_ReadOnly);
+    return result;
+}
+
 @interface IRBOpenCodeBridge : NSObject
 - (void)start;
 @end
@@ -21,6 +43,9 @@
     CIContext *_ci;
     BOOL _connecting,_approved,_control,_snapshotPending;
     uint64_t _session,_deadline,_snapshots;
+    uint64_t _observationVersion;
+    NSData *_lastPixelDigest;
+    NSString *_observation,*_publishedObservation;
     double _captureMs,_jpegMs;
     dispatch_source_t _gesture;
 }
@@ -79,6 +104,9 @@
     [_input releaseAll];
     _capture=nil;
     _ci=nil;
+    _lastPixelDigest=nil;
+    _observation=nil;
+    _publishedObservation=nil;
     [self status:@"stopped" extra:@{@"reason":reason}];
     [_peer send:IRB_STOP flags:0 pts:session data:IRBJSON(@{@"reason":reason})];
 }
@@ -101,7 +129,7 @@
     BOOL locked=[self locked];
     return @{@"model":[NSString stringWithUTF8String:u.machine],@"ios":UIDevice.currentDevice.systemVersion,
         @"width":@(_capture.width),@"height":@(_capture.height),@"orientation":@"natural_portrait",
-        @"service":IRB_SERVICE,@"locked":IRBBool(locked),@"control":IRBBool(_control),
+        @"service":IRB_SERVICE,@"observation_supported":@YES,@"locked":IRBBool(locked),@"control":IRBBool(_control),
         @"input_allowed":IRBBool(_control&&!locked),@"input_status":_input.status,
         @"input_diagnostics":_input.diagnostics};
 }
@@ -149,6 +177,19 @@
     if([op isEqual:@"get_screen_frame"]) { [self snapshot:r]; return; }
     if(!_control) { [self reply:r result:nil error:@"input disabled"]; return; }
     if(_gesture) { [self reply:r result:nil error:@"gesture or typing in progress"]; return; }
+    NSString *expected=r[@"observation"];
+    if(expected) {
+        if(![expected isEqualToString:_publishedObservation]) {
+            [self reply:r result:nil error:@"stale_observation"]; return;
+        }
+        // Check live pixels on the main queue immediately before starting input.
+        CVPixelBufferRef buffer=[self copyObservedFrame];
+        if(!buffer) { [self reply:r result:nil error:@"observation_unavailable"]; return; }
+        CVPixelBufferRelease(buffer);
+        if(![expected isEqualToString:_observation]) {
+            [self reply:r result:nil error:@"stale_observation"]; return;
+        }
+    }
     [self execute:r];
 }
 - (void)execute:(NSDictionary *)r {
@@ -180,14 +221,29 @@
     [self status:@"input_result" extra:@{@"operation":op,@"submitted":@(ok),@"input_diagnostics":_input.diagnostics}];
     [self reply:r result:@{@"state":@"submitted",@"delivery_verified":@NO} error:ok?nil:@"HID unavailable, invalid arguments, unsupported ASCII, or private API refused operation"];
 }
-- (void)snapshot:(NSDictionary *)r {
-    if(_snapshotPending) { [self reply:r result:nil error:@"snapshot busy"]; return; }
-    // Capture only when requested. The desktop viewer owns its video pipeline.
+- (CVPixelBufferRef)copyObservedFrame CF_RETURNS_RETAINED {
+    // Sample on demand. The desktop viewer owns its own video pipeline.
     uint64_t start=IRBNow();
     CVPixelBufferRef buffer=[_capture copyFrame];
+    NSData *digest=buffer?frameDigest(buffer):nil;
     _captureMs=(IRBNow()-start)/1000.0;
+    if(!digest) {
+        if(buffer) CVPixelBufferRelease(buffer);
+        return NULL;
+    }
+    if(![_lastPixelDigest isEqualToData:digest]) {
+        _lastPixelDigest=digest;
+        _observationVersion=MAX(_observationVersion+1,IRBNow());
+        _observation=[NSString stringWithFormat:@"%016llx",(unsigned long long)_observationVersion];
+    }
+    return buffer;
+}
+- (void)snapshot:(NSDictionary *)r {
+    if(_snapshotPending) { [self reply:r result:nil error:@"snapshot busy"]; return; }
+    CVPixelBufferRef buffer=[self copyObservedFrame];
     if(!buffer) { [self reply:r result:nil error:_capture.error?:@"capture unavailable"]; return; }
 
+    NSString *observation=_observation;
     _snapshotPending=YES;
     if(!_ci) _ci=[CIContext contextWithOptions:@{kCIContextUseSoftwareRenderer:@NO,kCIContextCacheIntermediates:@NO}];
     CIContext *context=_ci;
@@ -206,10 +262,11 @@
             self->_snapshotPending=NO;
             if(session!=self->_session||![self checkSession]) return;
             self->_jpegMs=elapsed;
-            if(!encoded) { [self reply:r result:nil error:@"JPEG unavailable or exceeds response limit"]; return; }
+            if(!encoded.length) { [self reply:r result:nil error:@"JPEG unavailable or exceeds response limit"]; return; }
             ++self->_snapshots;
+            self->_publishedObservation=observation;
             [self reply:r result:@{@"mime":@"image/jpeg",@"base64":encoded,@"width":@(width),
-                 @"height":@(height),@"orientation":@"natural_portrait"} error:nil];
+                 @"height":@(height),@"orientation":@"natural_portrait",@"observation":observation} error:nil];
         });
     }});
 }

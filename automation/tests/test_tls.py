@@ -150,8 +150,10 @@ class TLSTests(unittest.TestCase):
                                      input="\n".join(json.dumps(message) for message in messages) + "\n", timeout=10)
             self.assertEqual(process.returncode, 0, process.stderr)
             responses = [json.loads(line) for line in process.stdout.splitlines()]
-            self.assertEqual(responses[1]["result"]["content"], [
-                {"type": "image", "mimeType": "image/jpeg", "data": "/9j/2Q=="}])
+            image, observation = responses[1]["result"]["content"]
+            self.assertEqual(image, {"type": "image", "mimeType": "image/jpeg", "data": "/9j/2Q=="})
+            self.assertEqual(observation["type"], "text")
+            self.assertEqual(json.loads(observation["text"]), {"observation": "32461d5bd1773012"})
             self.assertFalse(responses[2]["result"]["isError"])
             self.assertTrue(mobile_status["auth"])
             self.assertEqual(mobile_status["credits"], [])

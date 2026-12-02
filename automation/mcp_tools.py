@@ -1,15 +1,23 @@
 """Shared, dependency-free MCP catalog and device adapter (Python 3.9+)."""
 import base64
+import hashlib
 import math
+import re
 import threading
+import time
 
 COORD = {"type": "number", "minimum": 0, "maximum": 1}
 DURATION = {"type": "integer", "minimum": 40, "maximum": 5000, "default": 400}
+OBSERVATION = {"type": "string", "pattern": "^[0-9a-f]{16}$"}
+INPUT_OPS = {"tap", "double_tap", "long_press", "swipe", "insert_text", "type_text"}
 
 
 def tool(name, description, properties=None, required=None, read=True):
+    properties = dict(properties or {})
+    if name in INPUT_OPS:
+        properties["observation"] = OBSERVATION
     return {"name": name, "description": description,
-            "inputSchema": {"type": "object", "properties": properties or {},
+            "inputSchema": {"type": "object", "properties": properties,
                             "required": required or [], "additionalProperties": False},
             "annotations": {"readOnlyHint": read,
                             "destructiveHint": not read and name != "disconnect",
@@ -19,7 +27,7 @@ def tool(name, description, properties=None, required=None, read=True):
 
 TOOLS = [
     tool("get_device_info", "Read actual model, iOS, lock state and input readiness."),
-    tool("get_screen_frame", "View a current JPEG screen image before selecting an action."),
+    tool("get_screen_frame", "View a current JPEG screen image and get its observation token for input."),
     tool("get_orientation", "Read natural-portrait capture dimensions and orientation."),
     tool("get_connection_status", "Read this adapter's status without connecting to the phone."),
     tool("get_performance_stats", "Read capture, JPEG encoding and thermal telemetry."),
@@ -44,14 +52,14 @@ TOOLS = [
 CATALOG = {entry["name"]: entry for entry in TOOLS}
 
 
-def screen_image(value):
+def screen_image(value, *, decode=False):
     if not isinstance(value, dict) or value.get("mime") != "image/jpeg":
         raise ValueError("unexpected image response")
     encoded = value.get("base64")
     if not isinstance(encoded, str) or len(encoded) > 2000000:
         raise ValueError("screen image exceeds response limit")
-    base64.b64decode(encoded, validate=True)
-    return encoded
+    raw = base64.b64decode(encoded, validate=True)
+    return raw if decode else encoded
 
 
 def validate(name, arguments):
@@ -78,8 +86,10 @@ def validate(name, arguments):
             if not math.isfinite(value) or not spec["minimum"] <= value <= spec["maximum"]:
                 raise ValueError(key + " is outside its allowed range")
         elif kind == "string":
-            if not isinstance(value, str) or not spec.get("minLength", 0) <= len(value) <= spec["maxLength"]:
+            if not isinstance(value, str) or not spec.get("minLength", 0) <= len(value) <= spec.get("maxLength", len(value)):
                 raise ValueError(key + " must be a bounded string")
+            if "pattern" in spec and not re.fullmatch(spec["pattern"], value):
+                raise ValueError(key + " does not match its required pattern")
             if name == "type_text" and not value.isascii():
                 raise ValueError("type_text supports US-layout ASCII only")
             try:
@@ -95,16 +105,22 @@ class DeviceAdapter:
     def __init__(self, config, control=False, factory=None):
         self.config, self.control, self.factory = config, control, factory
         self.client = None
+        self.observation = None
         self.lock = threading.RLock()
 
     def close(self):
         with self.lock:
             client, self.client = self.client, None
+            self.observation = None
             if client is not None:
                 client.close()
 
     def request(self, name, **arguments):
         return self.call(name, arguments)
+
+    def _device_checks_observation(self):
+        info = getattr(self.client, "device", None)
+        return isinstance(info, dict) and info.get("observation_supported") is True
 
     def call(self, name, arguments):
         arguments = validate(name, arguments)
@@ -119,6 +135,10 @@ class DeviceAdapter:
                 raise ValueError("input disabled; this adapter requires --control")
             if getattr(self.client, "error", None):
                 self.close()
+            if name in INPUT_OPS and "observation" in arguments and not self._device_checks_observation():
+                expected = arguments.pop("observation")
+                if self.observation is None or expected != self.observation["hash"]:
+                    raise ValueError("stale observation: capture a new frame")
             if self.client is None:
                 factory = self.factory
                 if factory is None:
@@ -131,8 +151,19 @@ class DeviceAdapter:
                     self.close()
                     raise
             try:
-                return self.client.request(name, **arguments)
+                result = self.client.request(name, **arguments)
             except Exception:
                 if getattr(self.client, "error", None):
                     self.close()
                 raise  # Never replay a failed or ambiguous input operation.
+            if name == "get_screen_frame":
+                raw = screen_image(result, decode=True)
+                if self._device_checks_observation():
+                    token = result.get("observation")
+                    if not isinstance(token, str) or not re.fullmatch(OBSERVATION["pattern"], token):
+                        raise ValueError("invalid device observation")
+                else:
+                    digest = hashlib.sha256(raw).hexdigest()[:16]
+                    self.observation = {"hash": digest, "at": time.monotonic()}
+                    result = dict(result, observation=digest)
+            return result

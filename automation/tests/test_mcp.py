@@ -1,4 +1,6 @@
 import base64
+import hashlib
+import json
 import unittest
 import sys
 from pathlib import Path
@@ -67,6 +69,17 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(result.is_error)
             self.assertEqual(result.content[0].type, "image")
             self.assertEqual(result.content[0].mime_type, "image/jpeg")
+            self.assertEqual(result.content[1].type, "text")
+            observation = json.loads(result.content[1].text)["observation"]
+            self.assertEqual(observation, hashlib.sha256(b"jpeg-fixture").hexdigest()[:16])
+            result = await client.call_tool("tap", {"x": .5, "y": .5, "observation": observation})
+            self.assertFalse(result.is_error)
+            self.assertEqual(calls[-1], ("tap", {"x": .5, "y": .5}))
+            count = len(calls)
+            result = await client.call_tool("tap", {"x": .5, "y": .5, "observation": "0" * 16})
+            self.assertTrue(result.is_error)
+            self.assertIn("stale observation", result.content[0].text)
+            self.assertEqual(len(calls), count)
             text = "AI 直接输入\n你好 😀 café 👩🏽‍💻"
             result = await client.call_tool("insert_text", {"text": text})
             self.assertFalse(result.is_error)

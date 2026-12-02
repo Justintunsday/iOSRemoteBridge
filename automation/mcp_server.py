@@ -1,15 +1,14 @@
 """Optional standard MCP stdio adapter. No network listener is opened locally."""
 import argparse
 import asyncio
-import base64
-from typing import Annotated
+import json
+from typing import Annotated, Optional
 from mcp.server import MCPServer
-from mcp.server.mcpserver import Image
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp.types import Tool as MCPTool, ToolAnnotations
+from mcp.types import ImageContent, TextContent, Tool as MCPTool, ToolAnnotations
 from pydantic import Field
 from .client import BridgeError
-from .mcp_tools import CATALOG, TOOLS, DeviceAdapter, screen_image, validate
+from .mcp_tools import CATALOG, TOOLS, DeviceAdapter, validate
 
 Coordinate = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
 Duration = Annotated[int, Field(ge=40, le=5000)]
@@ -33,7 +32,9 @@ def create_server(adapter):
         return server.tool(description=spec["description"],
                            annotations=ToolAnnotations(**spec["annotations"]))(function)
 
-    async def request(op, **parameters):
+    async def request(op, observation=None, **parameters):
+        if observation is not None:
+            parameters["observation"] = observation
         try: return await asyncio.to_thread(adapter.request, op, **parameters)
         except (BridgeError, OSError, ValueError) as exc: raise ToolError(str(exc)) from exc
 
@@ -43,10 +44,13 @@ def create_server(adapter):
         return await request("get_device_info")
 
     @register
-    async def get_screen_frame() -> Image:
+    async def get_screen_frame() -> list[ImageContent | TextContent]:
         """Inspect a current JPEG screen frame during an paired session. Protected output is not bypassed."""
         result = await request("get_screen_frame")
-        return Image(data=base64.b64decode(screen_image(result), validate=True), format="jpeg")
+        return [
+            ImageContent(type="image", mime_type=result["mime"], data=result["base64"]),
+            TextContent(type="text", text=json.dumps({"observation": result["observation"]})),
+        ]
 
     @register
     async def get_orientation() -> dict:
@@ -64,34 +68,37 @@ def create_server(adapter):
         return await request("get_performance_stats")
 
     @register
-    async def tap(x: Coordinate, y: Coordinate) -> dict:
+    async def tap(x: Coordinate, y: Coordinate, observation: Optional[str] = None) -> dict:
         """Tap a normalized natural-portrait point. Requires a paired control session."""
-        return await request("tap", x=x, y=y)
+        return await request("tap", x=x, y=y, observation=observation)
 
     @register
-    async def double_tap(x: Coordinate, y: Coordinate) -> dict:
+    async def double_tap(x: Coordinate, y: Coordinate, observation: Optional[str] = None) -> dict:
         """Double tap a point in the paired control session."""
-        return await request("double_tap", x=x, y=y)
+        return await request("double_tap", x=x, y=y, observation=observation)
 
     @register
-    async def long_press(x: Coordinate, y: Coordinate, duration_ms: Duration = 600) -> dict:
+    async def long_press(x: Coordinate, y: Coordinate, duration_ms: Duration = 600,
+                         observation: Optional[str] = None) -> dict:
         """Hold one point, then release. Completion reports scheduling, not semantic UI success."""
-        return await request("long_press", x=x, y=y, duration_ms=duration_ms)
+        return await request("long_press", x=x, y=y, duration_ms=duration_ms, observation=observation)
 
     @register
-    async def swipe(x: Coordinate, y: Coordinate, to_x: Coordinate, to_y: Coordinate, duration_ms: Duration = 400) -> dict:
+    async def swipe(x: Coordinate, y: Coordinate, to_x: Coordinate, to_y: Coordinate,
+                    duration_ms: Duration = 400, observation: Optional[str] = None) -> dict:
         """Swipe in the natural portrait coordinate plane. Never automatically retry after an ambiguous failure."""
-        return await request("swipe", x=x, y=y, to_x=to_x, to_y=to_y, duration_ms=duration_ms)
+        return await request("swipe", x=x, y=y, to_x=to_x, to_y=to_y, duration_ms=duration_ms,
+                             observation=observation)
 
     @register
-    async def insert_text(text: Annotated[str, Field(max_length=1024)]) -> dict:
+    async def insert_text(text: Annotated[str, Field(max_length=1024)], observation: Optional[str] = None) -> dict:
         """Insert literal Unicode into the observed focused field, bypassing IME composition. Prefer this for Chinese, emoji and ordinary text. Maximum 1024 UTF-16 units. Does not press Return or enable keyboard mode; never retry an ambiguous result."""
-        return await request("insert_text", text=text)
+        return await request("insert_text", text=text, observation=observation)
 
     @register
-    async def type_text(text: Annotated[str, Field(max_length=1024)]) -> dict:
+    async def type_text(text: Annotated[str, Field(max_length=1024)], observation: Optional[str] = None) -> dict:
         """Legacy US-layout ASCII key simulation; affected by the active IME. Prefer insert_text for literal text. Executes in the paired control session."""
-        return await request("type_text", text=text)
+        return await request("type_text", text=text, observation=observation)
 
     @register
     async def press_home() -> dict:

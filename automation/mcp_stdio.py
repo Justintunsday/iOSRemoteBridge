@@ -4,7 +4,7 @@ from functools import partial
 import json
 import sys
 from .client import BridgeClient
-from .mcp_tools import DeviceAdapter as Adapter, TOOLS, screen_image
+from .mcp_tools import DeviceAdapter as Adapter, TOOLS
 
 VERSIONS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"}
 MAX_LINE = 65536
@@ -55,8 +55,10 @@ class Server:
                     raise ValueError("tool name must be a string")
                 value = self.adapter.call(name, params.get("arguments", {}))
                 if name == "get_screen_frame":
-                    encoded = screen_image(value)
-                    content = [{"type": "image", "mimeType": "image/jpeg", "data": encoded}]
+                    content = [
+                        {"type": "image", "mimeType": value["mime"], "data": value["base64"]},
+                        {"type": "text", "text": json.dumps({"observation": value["observation"]})},
+                    ]
                 else:
                     content = [{"type": "text", "text": json.dumps(value, ensure_ascii=False, allow_nan=False)}]
                 result = {"content": content, "isError": False}
