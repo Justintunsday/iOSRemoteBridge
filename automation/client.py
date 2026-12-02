@@ -93,7 +93,7 @@ class BridgeClient:
                 with socket.create_connection(address, timeout=10) as raw:
                     raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                     return context.wrap_socket(raw, server_hostname=host)
-            except (ConnectionResetError, ssl.SSLEOFError):
+            except (ConnectionResetError, ssl.SSLEOFError, ssl.SSLZeroReturnError):
                 # The daemon has a two-second cooldown after a connection ends.
                 if attempt or self._stop.wait(3):
                     raise
