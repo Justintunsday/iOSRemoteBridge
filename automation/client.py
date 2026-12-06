@@ -38,6 +38,7 @@ class BridgeClient:
         self.mobile_use = mobile_use
         self.control, self.fps, self.timeout = control, fps, timeout
         self.sock = None
+        self._wakeup = None
         self._sequence = self._rx = self._request = 0
         self._send_lock = threading.Lock()
         self._outgoing = queue.Queue(maxsize=128)
@@ -64,8 +65,11 @@ class BridgeClient:
             if not hmac.compare_digest(pin, self.config["certificate_sha256"].lower()):
                 raise BridgeError("server certificate pin mismatch; no credentials sent")
             self.sock.setblocking(False)
+            self._wakeup = socket.socketpair()
+            for wake_socket in self._wakeup:
+                wake_socket.setblocking(False)
             self._send(wire.AUTH, {"token": self.config["token"], "control": self.control, "fps": self.fps, "video_window": self.video_window})
-            self._reader = threading.Thread(target=self._read, daemon=True)
+            self._reader = threading.Thread(target=self._read, args=(self.sock, self._wakeup[0]), daemon=True)
             self._reader.start()
             deadline = time.monotonic() + self.timeout
             while True:
@@ -106,6 +110,10 @@ class BridgeClient:
             header = wire.Header(kind, 0, len(payload), self._sequence, pts).pack()
             try: self._outgoing.put_nowait(header + payload)
             except queue.Full as exc: raise BridgeError("outgoing queue full") from exc
+            try:
+                self._wakeup[1].send(b"\0")
+            except BlockingIOError:
+                pass  # A full wake socket is already readable.
 
     def _failed(self, error):
         self.error = error
@@ -117,8 +125,7 @@ class BridgeClient:
                 try: pending.put_nowait(error)
                 except queue.Full: pass
 
-    def _read(self):
-        sock = self.sock
+    def _read(self, sock, wakeup):
         received = bytearray()
         pending = None
         offset = 0
@@ -140,7 +147,15 @@ class BridgeClient:
                         offset += sent
                         if offset == len(pending): pending = None
                     except (ssl.SSLWantReadError, ssl.SSLWantWriteError): pass
-                readable = sock.pending() or select.select([sock], [], [], .01)[0]
+                readable = sock.pending()
+                if not readable:
+                    wait = .01 if pending is not None else .25
+                    if pending is None and not self._outgoing.empty():
+                        wait = 0
+                    ready = select.select([sock, wakeup], [], [], wait)[0]
+                    if wakeup in ready:
+                        wakeup.recv(4096)
+                    readable = sock in ready
                 if readable:
                     try:
                         block = sock.recv(65536)
@@ -192,11 +207,16 @@ class BridgeClient:
 
     def close(self):
         self._failed(BridgeError("connection closed"))
-        if self.sock:
-            try: self.sock.shutdown(socket.SHUT_RDWR)
+        with self._send_lock:
+            sock, self.sock = self.sock, None
+            wakeup, self._wakeup = self._wakeup, None
+        if sock:
+            try: sock.shutdown(socket.SHUT_RDWR)
             except OSError: pass
-            self.sock.close()
-            self.sock = None
+            sock.close()
+        if wakeup:
+            wakeup[1].close()
+            wakeup[0].close()
 
     def __enter__(self): return self.connect()
     def __exit__(self, *args): self.close()

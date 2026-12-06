@@ -42,7 +42,7 @@ static NSData *frameDigest(CVPixelBufferRef buffer) {
     IRBInput *_input;
     CIContext *_ci;
     BOOL _connecting,_approved,_control,_snapshotPending;
-    uint64_t _session,_deadline,_snapshots;
+    uint64_t _session,_deadline,_snapshots,_snapshotReuses;
     uint64_t _observationVersion;
     NSData *_lastPixelDigest;
     NSString *_observation,*_publishedObservation;
@@ -129,7 +129,8 @@ static NSData *frameDigest(CVPixelBufferRef buffer) {
     BOOL locked=[self locked];
     return @{@"model":[NSString stringWithUTF8String:u.machine],@"ios":UIDevice.currentDevice.systemVersion,
         @"width":@(_capture.width),@"height":@(_capture.height),@"orientation":@"natural_portrait",
-        @"service":IRB_SERVICE,@"observation_supported":@YES,@"locked":IRBBool(locked),@"control":IRBBool(_control),
+        @"service":IRB_SERVICE,@"observation_supported":@YES,@"snapshot_revalidation":@YES,
+        @"locked":IRBBool(locked),@"control":IRBBool(_control),
         @"input_allowed":IRBBool(_control&&!locked),@"input_status":_input.status,
         @"input_diagnostics":_input.diagnostics};
 }
@@ -150,7 +151,7 @@ static NSData *frameDigest(CVPixelBufferRef buffer) {
             return;
         }
         _control=[IRBDictionary(data)[@"control"] isEqual:@YES];
-        _snapshots=0; _captureMs=0; _jpegMs=0;
+        _snapshots=0; _snapshotReuses=0; _captureMs=0; _jpegMs=0;
         _approved=YES;
         [self status:@"paired_session_started" extra:@{@"control":IRBBool(_control)}];
         [self send:@{@"event":@"authorized",@"device":[self info]}];
@@ -170,7 +171,7 @@ static NSData *frameDigest(CVPixelBufferRef buffer) {
     }
     if([op isEqual:@"get_performance_stats"]) {
         NSProcessInfo *process=NSProcessInfo.processInfo;
-        [self reply:r result:@{@"snapshots":@(_snapshots),@"capture_ms_last":@(_captureMs),
+        [self reply:r result:@{@"snapshots":@(_snapshots),@"snapshot_reuses":@(_snapshotReuses),@"capture_ms_last":@(_captureMs),
             @"jpeg_ms_last":@(_jpegMs),@"thermal_state":@(process.thermalState),
             @"low_power_mode":IRBBool(process.lowPowerModeEnabled)} error:nil]; return;
     }
@@ -244,6 +245,15 @@ static NSData *frameDigest(CVPixelBufferRef buffer) {
     if(!buffer) { [self reply:r result:nil error:_capture.error?:@"capture unavailable"]; return; }
 
     NSString *observation=_observation;
+    NSString *known=r[@"known_observation"];
+    if([known isEqualToString:observation]&&[known isEqualToString:_publishedObservation]) {
+        CVPixelBufferRelease(buffer);
+        ++_snapshots;
+        ++_snapshotReuses;
+        _jpegMs=0;
+        [self reply:r result:@{@"unchanged":@YES,@"observation":observation} error:nil];
+        return;
+    }
     _snapshotPending=YES;
     if(!_ci) _ci=[CIContext contextWithOptions:@{kCIContextUseSoftwareRenderer:@NO,kCIContextCacheIntermediates:@NO}];
     CIContext *context=_ci;

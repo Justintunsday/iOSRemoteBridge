@@ -23,6 +23,8 @@ int main(void) { @autoreleasepool {
     require(IRBValidateMobileUseRequest(@{@"op":@"get_screen_frame",@"id":@1}));
     require(IRBValidateMobileUseRequest(@{@"op":@"insert_text",@"id":@1,@"text":@"你好 😀"}));
     NSString *observation=@"00000000abcdef01";
+    require(IRBValidateMobileUseRequest(@{@"op":@"get_screen_frame",@"id":@1,@"known_observation":observation}));
+    require(!IRBValidateMobileUseRequest(@{@"op":@"tap",@"id":@1,@"x":@.5,@"y":@.3,@"known_observation":observation}));
     require(IRBValidateMobileUseRequest(@{@"op":@"tap",@"id":@1,@"x":@.5,@"y":@.3,@"observation":observation}));
     require(IRBValidateMobileUseRequest(@{@"op":@"swipe",@"id":@1,@"x":@.5,@"y":@.8,
         @"to_x":@.5,@"to_y":@.2,@"duration_ms":@400,@"observation":observation}));
@@ -30,6 +32,7 @@ int main(void) { @autoreleasepool {
     require(!IRBValidateMobileUseRequest(@{@"op":@"get_screen_frame",@"id":@1,@"observation":observation}));
     for(id invalid in @[NSNull.null,@123,@"00000000ABCDEF01",@"00000000abcdef01\n",@"0"]) {
         require(!IRBValidateMobileUseRequest(@{@"op":@"tap",@"id":@1,@"x":@.5,@"y":@.3,@"observation":invalid}));
+        require(!IRBValidateMobileUseRequest(@{@"op":@"get_screen_frame",@"id":@1,@"known_observation":invalid}));
     }
     require(!IRBValidateMobileUseRequest(@{@"op":@"configure",@"id":@1,@"bitrate":@1000000}));
     require(!IRBValidateMobileUseRequest(@{@"op":@"keyboard_mode",@"id":@1,@"enabled":@YES}));

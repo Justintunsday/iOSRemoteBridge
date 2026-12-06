@@ -6,15 +6,17 @@ static inline BOOL IRBFiniteNumber(id value,double minimum,double maximum,BOOL i
     double n=[value doubleValue];
     return isfinite(n)&&n>=minimum&&n<=maximum&&(!integer||floor(n)==n);
 }
-static inline BOOL IRBValidInputObservation(NSString *op,id value) {
-    if(![op isEqual:@"tap"]&&![op isEqual:@"double_tap"]&&![op isEqual:@"long_press"]&&
-       ![op isEqual:@"swipe"]&&![op isEqual:@"type_text"]&&![op isEqual:@"insert_text"]) return NO;
+static inline BOOL IRBValidObservation(id value) {
     if(![value isKindOfClass:NSString.class]||[value length]!=16) return NO;
     for(NSUInteger i=0;i<16;++i) {
         unichar c=[value characterAtIndex:i];
         if(!(c>='0'&&c<='9')&&!(c>='a'&&c<='f')) return NO;
     }
     return YES;
+}
+static inline BOOL IRBObservationInput(NSString *op) {
+    return [op isEqual:@"tap"]||[op isEqual:@"double_tap"]||[op isEqual:@"long_press"]||
+           [op isEqual:@"swipe"]||[op isEqual:@"type_text"]||[op isEqual:@"insert_text"];
 }
 /* Validate again in SpringBoard, even after daemon validation. No untrusted
    object may receive numeric/string selectors before its type is checked. */
@@ -38,7 +40,9 @@ static inline BOOL IRBValidateRequest(NSDictionary *r,BOOL internal) {
     NSString *op=r[@"op"]; NSArray *fields=schemas[op]; if(!fields) return NO;
     for(id key in r) {
         if([key isEqual:@"id"]||[key isEqual:@"op"]||[fields containsObject:key]) continue;
-        if(![key isEqual:@"observation"]||!IRBValidInputObservation(op,r[key])) return NO;
+        if([key isEqual:@"observation"]&&IRBObservationInput(op)&&IRBValidObservation(r[key])) continue;
+        if([key isEqual:@"known_observation"]&&[op isEqual:@"get_screen_frame"]&&IRBValidObservation(r[key])) continue;
+        return NO;
     }
     for(NSString *key in fields) {
         if([op isEqual:@"configure"]&&([key isEqual:@"fps"]||[key isEqual:@"scale"])) continue;

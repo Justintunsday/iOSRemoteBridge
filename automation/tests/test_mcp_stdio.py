@@ -195,6 +195,54 @@ class StdioTests(unittest.TestCase):
         adapter.client.token = None
         self.assertTrue(self.call(server, 'get_screen_frame')['isError'])
 
+    def test_revalidated_screen_reuses_only_the_frame_confirmed_by_the_device(self):
+        class RevalidatingDevice(Fake):
+            device = {'observation_supported': True, 'snapshot_revalidation': True}
+            token = '0000000000000001'
+
+            def request(self, name, **args):
+                if args.get('known_observation') == self.token:
+                    self.calls.append((name, args))
+                    return {'unchanged': True, 'observation': self.token}
+                result = super().request(name, **args)
+                return dict(result, observation=self.token)
+
+        adapter, server = self.ready()
+        adapter.factory = RevalidatingDevice
+        original = self.call(server, 'get_screen_frame')
+        self.assertFalse(original['isError'])
+        self.assertEqual(self.call(server, 'get_screen_frame'), original)
+        self.assertEqual(adapter.client.calls, [
+            ('get_screen_frame', {}),
+            ('get_screen_frame', {'known_observation': '0000000000000001'}),
+        ])
+        adapter.client.token = '0000000000000002'
+        adapter.client.frame = b'changed pixels'
+        updated = self.call(server, 'get_screen_frame')
+        self.assertNotEqual(updated, original)
+        self.assertEqual(base64.b64decode(updated['content'][0]['data']), b'changed pixels')
+        self.assertEqual(self.call(server, 'get_screen_frame'), updated)
+
+        self.call(server, 'disconnect')
+        self.assertEqual(self.call(server, 'get_screen_frame'), original)
+        self.assertEqual(adapter.client.calls, [('get_screen_frame', {})])
+
+    def test_unexpected_unchanged_screen_does_not_expose_a_cached_frame(self):
+        class InvalidDevice(Fake):
+            device = {'observation_supported': True, 'snapshot_revalidation': True}
+
+            def request(self, name, **args):
+                if args:
+                    return {'unchanged': True, 'observation': '0000000000000002'}
+                return dict(super().request(name), observation='0000000000000001')
+
+        adapter, server = self.ready()
+        adapter.factory = InvalidDevice
+        self.assertFalse(self.call(server, 'get_screen_frame')['isError'])
+        rejected = self.call(server, 'get_screen_frame')
+        self.assertTrue(rejected['isError'])
+        self.assertEqual(rejected['content'][0]['text'], 'invalid unchanged screen response')
+
     def test_invalid_arguments_do_not_reach_device(self):
         a,s=self.ready(True)
         for args in [{'x':-1,'y':.5},{'x':True,'y':.5},{'x':float('nan'),'y':.5},{'x':.5,'y':.5,'extra':1},{'x':.5}]:

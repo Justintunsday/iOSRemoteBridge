@@ -106,12 +106,14 @@ class DeviceAdapter:
         self.config, self.control, self.factory = config, control, factory
         self.client = None
         self.observation = None
+        self._last_frame = None
         self.lock = threading.RLock()
 
     def close(self):
         with self.lock:
             client, self.client = self.client, None
             self.observation = None
+            self._last_frame = None
             if client is not None:
                 client.close()
 
@@ -150,6 +152,9 @@ class DeviceAdapter:
                 except BaseException:
                     self.close()
                     raise
+            cached = self._last_frame if name == "get_screen_frame" else None
+            if cached is not None:
+                arguments["known_observation"] = cached["observation"]
             try:
                 result = self.client.request(name, **arguments)
             except Exception:
@@ -157,11 +162,17 @@ class DeviceAdapter:
                     self.close()
                 raise  # Never replay a failed or ambiguous input operation.
             if name == "get_screen_frame":
+                if isinstance(result, dict) and result.get("unchanged") is True:
+                    if cached is None or result.get("observation") != cached["observation"]:
+                        raise ValueError("invalid unchanged screen response")
+                    return dict(cached)
                 raw = screen_image(result, decode=True)
                 if self._device_checks_observation():
                     token = result.get("observation")
                     if not isinstance(token, str) or not re.fullmatch(OBSERVATION["pattern"], token):
                         raise ValueError("invalid device observation")
+                    if self.client.device.get("snapshot_revalidation") is True:
+                        self._last_frame = dict(result)
                 else:
                     digest = hashlib.sha256(raw).hexdigest()[:16]
                     self.observation = {"hash": digest, "at": time.monotonic()}
