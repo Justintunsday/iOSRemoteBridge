@@ -70,7 +70,7 @@ MCP 將版本放在圖片後的 JSON 文字區塊 `{"observation":"..."}`。
 
 支援 `binary_snapshot` 的設備可直接在 IRB1 回應中傳送 JPEG。MCP 和 Python API
 繼續使用原有的圖片格式，舊客戶端可以照常取得 Base64 JSON 回應。
-在配對的手機上執行 `tools/profile_mobile_use.py --config PAIRING` 可量測擷取、逐像素核對、
+在配對手機的原始碼目錄執行 `python3 -m tools.profile_mobile_use --config PAIRING` 可量測擷取、逐像素核對、
 編碼和回應傳輸。腳本需要設備與客戶端共用同一個單調時鐘。
 
 ## 驗證與停止

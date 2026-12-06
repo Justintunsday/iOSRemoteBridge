@@ -32,8 +32,8 @@ static NSData *encodeJPEG(CVPixelBufferRef buffer,IRBFrameProfile *profile) {
     const void *pixels=CVPixelBufferGetBaseAddress(buffer);
     CGImageRef image=NULL;
     if(pixels&&width&&height&&stride>=width*4&&height<=SIZE_MAX/stride) {
-        CGColorSpaceRef color=CVImageBufferGetColorSpace(buffer);
-        if(color) CGColorSpaceRetain(color); else color=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        // The native BGRA capture pool has no color-space attachment.
+        CGColorSpaceRef color=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
         CGDataProviderRef provider=CGDataProviderCreateWithData(NULL,pixels,stride*height,NULL);
         if(provider&&color) image=CGImageCreate(width,height,8,32,stride,color,
             kCGBitmapByteOrder32Little|kCGImageAlphaPremultipliedFirst,provider,NULL,false,kCGRenderingIntentDefault);
