@@ -98,7 +98,8 @@ class StdioTests(unittest.TestCase):
                     if spec['name'] in ('disconnect', 'get_connection_status'):
                         continue
                     args = {name: sample_args.get(name, prop.get('default', .5))
-                            for name, prop in spec['inputSchema']['properties'].items()}
+                            for name, prop in spec['inputSchema']['properties'].items()
+                            if name != 'wait_for_observation_ms'}
                     result = await client.call_tool(spec['name'], args)
                     self.assertEqual(result.is_error, spec['name'] == 'tap', spec['name'])
                     if spec['name'] in INPUT_OPS:
@@ -162,7 +163,7 @@ class StdioTests(unittest.TestCase):
 
     def test_device_observation_is_returned_and_stale_input_is_forwarded(self):
         class DeviceObservation(Fake):
-            device = {'observation_supported': True}
+            device = {'observation_supported': True, 'observation_wait_supported': True}
 
             def request(self, name, **args):
                 if name == 'tap':
@@ -184,6 +185,13 @@ class StdioTests(unittest.TestCase):
         self.assertEqual(obs, DeviceObservation.token)
         point = {'x': .5, 'y': .5, 'observation': obs}
         self.assertFalse(self.call(server, 'tap', point)['isError'])
+        waited = dict(point, wait_for_observation_ms=2000)
+        self.assertFalse(self.call(server, 'tap', waited)['isError'])
+        self.assertEqual(adapter.client.calls[-1], ('tap', waited))
+        for args in (dict(point, wait_for_observation_ms=2001),
+                     {'x': .5, 'y': .5, 'wait_for_observation_ms': 2000}):
+            self.assertTrue(self.call(server, 'tap', args)['isError'])
+            self.assertEqual(adapter.client.calls[-1], ('tap', waited))
 
         adapter.client.token = '0000000000000002'
         self.assertFalse(self.call(server, 'get_screen_frame')['isError'])

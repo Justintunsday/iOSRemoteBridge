@@ -30,6 +30,13 @@ int main(void) { @autoreleasepool {
     require(IRBValidateMobileUseRequest(@{@"op":@"get_screen_frame",@"id":@1,@"known_observation":observation}));
     require(!IRBValidateMobileUseRequest(@{@"op":@"tap",@"id":@1,@"x":@.5,@"y":@.3,@"known_observation":observation}));
     require(IRBValidateMobileUseRequest(@{@"op":@"tap",@"id":@1,@"x":@.5,@"y":@.3,@"observation":observation}));
+    require(IRBValidateMobileUseRequest(@{@"op":@"tap",@"id":@1,@"x":@.5,@"y":@.3,
+        @"observation":observation,@"wait_for_observation_ms":@2000}));
+    require(!IRBValidateMobileUseRequest(@{@"op":@"tap",@"id":@1,@"x":@.5,@"y":@.3,@"wait_for_observation_ms":@2000}));
+    for(id invalidWait in @[@YES,@0,@2001,@1.5]) {
+        require(!IRBValidateMobileUseRequest(@{@"op":@"tap",@"id":@1,@"x":@.5,@"y":@.3,
+            @"observation":observation,@"wait_for_observation_ms":invalidWait}));
+    }
     require(IRBValidateMobileUseRequest(@{@"op":@"swipe",@"id":@1,@"x":@.5,@"y":@.8,
         @"to_x":@.5,@"to_y":@.2,@"duration_ms":@400,@"observation":observation}));
     require(IRBValidateMobileUseRequest(@{@"op":@"insert_text",@"id":@1,@"text":@"ok",@"observation":observation}));
@@ -80,6 +87,10 @@ int main(void) { @autoreleasepool {
     require(IRBCompareAndSavePixels(frame,6,saved,4,2,true));
     frame[4]=0; frame[11]=0;
     require(IRBCompareAndSavePixels(frame,6,saved,4,2,true));
+    frame[9]=0;
+    require(!IRBEqualPixels(frame,6,saved,4,2));
+    frame[9]=8;
+    require(IRBEqualPixels(frame,6,saved,4,2));
     frame[9]=0;
     require(!IRBCompareAndSavePixels(frame,6,saved,4,2,true));
     require(IRBCompareAndSavePixels(frame,6,saved,4,2,true));

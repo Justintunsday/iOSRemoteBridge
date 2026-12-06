@@ -17,12 +17,16 @@ description: 透過 OpenCode 的 iOSRemoteBridge 讀取已配對 iPhone 的畫�
    如果模型未收到畫面，先檢查圖片傳遞。
 3. 點按和滑動使用手機原始直向畫面，坐標範圍為 0 到 1。將像素位置分別除以
    原圖寬和高。裁切或旋轉後須先換算回原圖。每次操作後重新截圖。
+   把最新截圖的 `observation` 帶入操作。若狀態列等位置有短暫動畫，並且
+   `get_device_info` 回報 `observation_wait_supported: true`，點按或滑動可帶
+   `wait_for_observation_ms: 2000`，讓設備等到整張畫面與原圖完全相同才執行。
+   若仍收到 `stale_observation`，重新截圖並確認目標。保留觀測碼再操作。
 4. 普通文字用 `insert_text(text)`。先確認畫面上的輸入焦點，以及
    `input_diagnostics.literal_text_ready` 為 `true`。支援中文、emoji、換行，
    上限為 1,024 個 UTF-16 單元。以新畫面確認內容。需要美式鍵盤按鍵時才用
    `type_text`，實際結果取決於輸入法。
 5. `press_home()` 回到主畫面。有已確認的 bundle ID 時可用
-   `launch_app(bundle_id)`，然後查看前景 App。
+   `launch_app(bundle_id)`。裝置確認目標 App 已到前景後回傳 `opened`。
 
 有專用系統服務時，優先用該介面查詢和調整設定、鬧鐘及提醒事項，寫入後讀回確認。
 

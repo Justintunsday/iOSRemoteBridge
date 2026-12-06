@@ -65,6 +65,10 @@ MCP 將版本放在圖片後的 JSON 文字區塊 `{"observation":"..."}`。
 `stale_observation`，此時請重新截圖並確認目標。取樣發生在截圖與帶觀測碼的輸入前，
 兩次取樣之間出現又消失的變化可能不會被記錄。參數仍為可選，舊設備沿用客戶端的 JPEG 雜湊。
 
+設備宣告 `observation_wait_supported: true` 時，`tap` 和 `swipe` 可以同時帶
+`observation` 和 `wait_for_observation_ms`（1–2000）。設備只在有效期限內重新拍到
+與原圖逐像素完全相同的畫面後執行一次。觀測已被更新、會話結束或裝置鎖定時會取消等待。
+
 設備宣告 `snapshot_revalidation: true` 時，MCP 會在同一連線中帶上最近收到的版本。
 設備仍會重新擷取並核對整張畫面。確認版本一致時，MCP 重用上一張 JPEG，並照常回傳完整的圖片與觀測碼。
 

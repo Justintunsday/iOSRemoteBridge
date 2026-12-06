@@ -9,6 +9,8 @@ import time
 COORD = {"type": "number", "minimum": 0, "maximum": 1}
 DURATION = {"type": "integer", "minimum": 40, "maximum": 5000, "default": 400}
 OBSERVATION = {"type": "string", "pattern": "^[0-9a-f]{16}$"}
+OBSERVATION_WAIT = {"type": "integer", "minimum": 1, "maximum": 2000,
+                    "description": "Requires observation. Allow time for the entire observed frame to match exactly before input."}
 INPUT_OPS = {"tap", "double_tap", "long_press", "swipe", "insert_text", "type_text"}
 
 
@@ -31,21 +33,22 @@ TOOLS = [
     tool("get_orientation", "Read natural-portrait capture dimensions and orientation."),
     tool("get_connection_status", "Read this adapter's status without connecting to the phone."),
     tool("get_performance_stats", "Read capture, JPEG encoding and thermal telemetry."),
-    tool("tap", "Tap a point observed in the latest image; inspect a fresh image afterwards.",
-         {"x": COORD, "y": COORD}, ["x", "y"], False),
+    tool("tap", "Tap a point in the latest image. With a fresh observation, use wait_for_observation_ms (up to 2000) for brief screen animation. Inspect the resulting screen.",
+         {"x": COORD, "y": COORD, "wait_for_observation_ms": OBSERVATION_WAIT}, ["x", "y"], False),
     tool("double_tap", "Double tap an observed point, then inspect a fresh image.",
          {"x": COORD, "y": COORD}, ["x", "y"], False),
     tool("long_press", "Hold an observed point, then release and inspect a fresh image.",
          {"x": COORD, "y": COORD, "duration_ms": dict(DURATION, default=600)}, ["x", "y"], False),
-    tool("swipe", "Swipe in normalized natural-portrait coordinates; then inspect a fresh image.",
-         {"x": COORD, "y": COORD, "to_x": COORD, "to_y": COORD, "duration_ms": DURATION},
+    tool("swipe", "Swipe in normalized natural-portrait coordinates. With a fresh observation, use wait_for_observation_ms (up to 2000) for brief screen animation. Inspect the resulting screen.",
+         {"x": COORD, "y": COORD, "to_x": COORD, "to_y": COORD, "duration_ms": DURATION,
+          "wait_for_observation_ms": OBSERVATION_WAIT},
          ["x", "y", "to_x", "to_y"], False),
     tool("insert_text", "Insert literal Unicode into the observed focused field, bypassing IME composition. Prefer for ordinary text, Chinese and emoji. At most 1024 UTF-16 units. Does not press Return or require keyboard mode. Never replay an ambiguous result.",
          {"text": {"type": "string", "maxLength": 1024}}, ["text"], False),
     tool("type_text", "Legacy US-layout ASCII key simulation, affected by the active IME. Prefer insert_text for literal text.",
          {"text": {"type": "string", "maxLength": 1024}}, ["text"], False),
     tool("press_home", "Press Home, then inspect the resulting screen.", read=False),
-    tool("launch_app", "Request launching a confirmed installed bundle ID. Experimental: inspect the screen even after an error before retrying.",
+    tool("launch_app", "Open a confirmed installed bundle ID and verify that it reaches the foreground. Inspect the screen before retrying after an error.",
          {"bundle_id": {"type": "string", "minLength": 1, "maxLength": 255}}, ["bundle_id"], False),
     tool("disconnect", "Release this adapter's device session.", read=False),
 ]
@@ -72,6 +75,8 @@ def validate(name, arguments):
         raise ValueError("unknown tool argument")
     if set(schema["required"]) - set(arguments):
         raise ValueError("missing tool argument")
+    if "wait_for_observation_ms" in arguments and "observation" not in arguments:
+        raise ValueError("wait_for_observation_ms requires observation")
     result = dict(arguments)
     for key, spec in schema["properties"].items():
         if key not in result:
@@ -137,6 +142,10 @@ class DeviceAdapter:
                 raise ValueError("input disabled; this adapter requires --control")
             if getattr(self.client, "error", None):
                 self.close()
+            if "wait_for_observation_ms" in arguments:
+                device = getattr(self.client, "device", None)
+                if not isinstance(device, dict) or device.get("observation_wait_supported") is not True:
+                    raise ValueError("observation wait requires a current screenshot from a supported device")
             if name in INPUT_OPS and "observation" in arguments and not self._device_checks_observation():
                 expected = arguments.pop("observation")
                 if self.observation is None or expected != self.observation["hash"]:

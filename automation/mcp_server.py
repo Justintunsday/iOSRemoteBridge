@@ -12,6 +12,7 @@ from .mcp_tools import CATALOG, TOOLS, DeviceAdapter, validate
 
 Coordinate = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
 Duration = Annotated[int, Field(ge=40, le=5000)]
+ObservationWait = Annotated[int, Field(ge=1, le=2000)]
 class BridgeMCPServer(MCPServer):
     async def list_tools(self):
         return [MCPTool(**entry) for entry in TOOLS]
@@ -32,9 +33,11 @@ def create_server(adapter):
         return server.tool(description=spec["description"],
                            annotations=ToolAnnotations(**spec["annotations"]))(function)
 
-    async def request(op, observation=None, **parameters):
+    async def request(op, observation=None, wait_for_observation_ms=None, **parameters):
         if observation is not None:
             parameters["observation"] = observation
+        if wait_for_observation_ms is not None:
+            parameters["wait_for_observation_ms"] = wait_for_observation_ms
         try: return await asyncio.to_thread(adapter.request, op, **parameters)
         except (BridgeError, OSError, ValueError) as exc: raise ToolError(str(exc)) from exc
 
@@ -68,9 +71,11 @@ def create_server(adapter):
         return await request("get_performance_stats")
 
     @register
-    async def tap(x: Coordinate, y: Coordinate, observation: Optional[str] = None) -> dict:
+    async def tap(x: Coordinate, y: Coordinate, observation: Optional[str] = None,
+                  wait_for_observation_ms: Optional[ObservationWait] = None) -> dict:
         """Tap a normalized natural-portrait point. Requires a paired control session."""
-        return await request("tap", x=x, y=y, observation=observation)
+        return await request("tap", x=x, y=y, observation=observation,
+                             wait_for_observation_ms=wait_for_observation_ms)
 
     @register
     async def double_tap(x: Coordinate, y: Coordinate, observation: Optional[str] = None) -> dict:
@@ -85,10 +90,11 @@ def create_server(adapter):
 
     @register
     async def swipe(x: Coordinate, y: Coordinate, to_x: Coordinate, to_y: Coordinate,
-                    duration_ms: Duration = 400, observation: Optional[str] = None) -> dict:
+                    duration_ms: Duration = 400, observation: Optional[str] = None,
+                    wait_for_observation_ms: Optional[ObservationWait] = None) -> dict:
         """Swipe in the natural portrait coordinate plane. Never automatically retry after an ambiguous failure."""
         return await request("swipe", x=x, y=y, to_x=to_x, to_y=to_y, duration_ms=duration_ms,
-                             observation=observation)
+                             observation=observation, wait_for_observation_ms=wait_for_observation_ms)
 
     @register
     async def insert_text(text: Annotated[str, Field(max_length=1024)], observation: Optional[str] = None) -> dict:
@@ -107,7 +113,7 @@ def create_server(adapter):
 
     @register
     async def launch_app(bundle_id: Annotated[str, Field(min_length=1, max_length=255)]) -> dict:
-        """Request launching an installed app. Executes directly; private API is experimental."""
+        """Open an installed app and confirm that it reaches the foreground."""
         return await request("launch_app", bundle_id=bundle_id)
 
     @register

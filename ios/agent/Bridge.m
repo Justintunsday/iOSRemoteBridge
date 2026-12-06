@@ -150,12 +150,23 @@ static NSData *encodeJPEG(CVPixelBufferRef buffer,IRBFrameProfile *profile) {
     [self stopSession:error];
     return NO;
 }
+- (NSString *)frontmostBundleID {
+    UIApplication *springboard=UIApplication.sharedApplication;
+    SEL frontmost=NSSelectorFromString(@"_accessibilityFrontMostApplication");
+    if(![springboard respondsToSelector:frontmost]) return nil;
+    id application=((id(*)(id,SEL))objc_msgSend)(springboard,frontmost);
+    if(!application) return @"com.apple.springboard";
+    SEL bundle=@selector(bundleIdentifier);
+    id identifier=[application respondsToSelector:bundle]?((id(*)(id,SEL))objc_msgSend)(application,bundle):nil;
+    return [identifier isKindOfClass:NSString.class]?identifier:nil;
+}
 - (NSDictionary *)info {
     struct utsname u; uname(&u);
     BOOL locked=[self locked];
     return @{@"model":[NSString stringWithUTF8String:u.machine],@"ios":UIDevice.currentDevice.systemVersion,
         @"width":@(_capture.width),@"height":@(_capture.height),@"orientation":@"natural_portrait",
         @"service":IRB_SERVICE,@"observation_supported":@YES,@"snapshot_revalidation":@YES,@"binary_snapshot":@YES,
+        @"observation_wait_supported":@YES,
         @"locked":IRBBool(locked),@"control":IRBBool(_control),
         @"input_allowed":IRBBool(_control&&!locked),@"input_status":_input.status,
         @"input_diagnostics":_input.diagnostics};
@@ -205,15 +216,19 @@ static NSData *encodeJPEG(CVPixelBufferRef buffer,IRBFrameProfile *profile) {
     }
     if([op isEqual:@"get_screen_frame"]) { [self snapshot:r]; return; }
     if(!_control) { [self reply:r result:nil error:@"input disabled"]; return; }
-    if(_gesture) { [self reply:r result:nil error:@"gesture or typing in progress"]; return; }
+    if(_gesture) { [self reply:r result:nil error:@"input operation in progress"]; return; }
     NSString *expected=r[@"observation"];
     if(expected) {
         if(![expected isEqualToString:_publishedObservation]) {
             [self reply:r result:nil error:@"stale_observation"]; return;
         }
+        if(r[@"wait_for_observation_ms"]) {
+            [self waitForObservation:r expected:expected];
+            return;
+        }
         // Check live pixels on the main queue immediately before starting input.
         IRBFrameProfile profile={.started=IRBNow()};
-        CVPixelBufferRef buffer=[self copyObservedFrame:&profile];
+        CVPixelBufferRef buffer=[self copyObservedFrame:&profile matches:NULL];
         profile.ready=IRBNow();
         _guardProfile=profile;
         if(!buffer) { [self reply:r result:nil error:@"observation_unavailable"]; return; }
@@ -223,6 +238,66 @@ static NSData *encodeJPEG(CVPixelBufferRef buffer,IRBFrameProfile *profile) {
         }
     }
     [self execute:r];
+}
+- (void)waitForObservation:(NSDictionary *)request expected:(NSString *)expected {
+    uint64_t session=_session,deadline=IRBNow()+[request[@"wait_for_observation_ms"] unsignedLongLongValue]*1000;
+    _gesture=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,dispatch_get_main_queue());
+    dispatch_source_set_timer(_gesture,DISPATCH_TIME_NOW,80*NSEC_PER_MSEC,2*NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(_gesture,^{
+        if(session!=self->_session||![self checkSession]) return;
+        BOOL matches=NO;
+        NSString *error=nil;
+        if(IRBNow()>=deadline||![expected isEqualToString:self->_publishedObservation]||
+           ![expected isEqualToString:self->_observation]) {
+            error=@"stale_observation";
+        } else {
+            IRBFrameProfile profile={.started=IRBNow()};
+            // Wait on the original observed pixels. A probe never publishes a different frame.
+            CVPixelBufferRef buffer=[self copyObservedFrame:&profile matches:&matches];
+            if(!buffer) error=@"observation_unavailable";
+            else {
+                if(IRBNow()>=deadline) {
+                    if(!matches) [self checkPixels:buffer profile:&profile matches:NULL];
+                    error=@"stale_observation";
+                }
+                CVPixelBufferRelease(buffer);
+            }
+            profile.ready=IRBNow();
+            self->_guardProfile=profile;
+        }
+        if(!matches&&!error) return;
+        dispatch_source_cancel(self->_gesture); self->_gesture=nil;
+        if(error) [self reply:request result:nil error:error];
+        else [self execute:request];
+    });
+    dispatch_resume(_gesture);
+}
+- (void)launchApp:(NSDictionary *)request {
+    NSString *bundle=request[@"bundle_id"];
+    NSString *frontmost=[self frontmostBundleID];
+    if(!frontmost) { [self reply:request result:nil error:@"foreground app detection unavailable"]; return; }
+    if([frontmost isEqualToString:bundle]) {
+        [self reply:request result:@{@"state":@"opened",@"bundle_id":bundle,@"delivery_verified":@YES} error:nil];
+        return;
+    }
+    Class cls=NSClassFromString(@"LSApplicationWorkspace");
+    SEL shared=NSSelectorFromString(@"defaultWorkspace");
+    SEL open=NSSelectorFromString(@"openApplicationWithBundleIdentifier:configuration:completionHandler:");
+    id workspace=[cls respondsToSelector:shared]?((id(*)(id,SEL))objc_msgSend)(cls,shared):nil;
+    if(![workspace respondsToSelector:open]) { [self reply:request result:nil error:@"async app launcher unavailable"]; return; }
+    uint64_t session=_session,deadline=IRBNow()+3000000;
+    _gesture=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,dispatch_get_main_queue());
+    dispatch_source_set_timer(_gesture,dispatch_time(DISPATCH_TIME_NOW,60*NSEC_PER_MSEC),60*NSEC_PER_MSEC,2*NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(_gesture,^{
+        if(session!=self->_session||![self checkSession]) return;
+        BOOL opened=[[self frontmostBundleID] isEqualToString:bundle];
+        if(!opened&&IRBNow()<deadline) return;
+        dispatch_source_cancel(self->_gesture); self->_gesture=nil;
+        [self reply:request result:@{@"state":@"opened",@"bundle_id":bundle,@"delivery_verified":@YES}
+               error:opened?nil:@"launch not confirmed; inspect the current screen before retrying"];
+    });
+    dispatch_resume(_gesture);
+    ((void(*)(id,SEL,id,id,id))objc_msgSend)(workspace,open,bundle,nil,nil);
 }
 - (void)execute:(NSDictionary *)r {
     NSString *op=r[@"op"]; BOOL ok=NO;
@@ -241,19 +316,12 @@ static NSData *encodeJPEG(CVPixelBufferRef buffer,IRBFrameProfile *profile) {
             error:ok?nil:@"literal Unicode input unavailable; no keyboard fallback was attempted"];
         return;
     } else if([op isEqual:@"press_home"]) ok=[_input button:@"home"];
-    else if([op isEqual:@"launch_app"]) {
-        NSString *bundle=r[@"bundle_id"];
-        Class cls=NSClassFromString(@"LSApplicationWorkspace");
-        SEL shared=NSSelectorFromString(@"defaultWorkspace"),launch=NSSelectorFromString(@"openApplicationWithBundleID:");
-        if([bundle isKindOfClass:NSString.class]&&bundle.length<256&&[cls respondsToSelector:shared]) {
-            id ws=((id(*)(id,SEL))objc_msgSend)(cls,shared);
-            if([ws respondsToSelector:launch]) ok=((BOOL(*)(id,SEL,id))objc_msgSend)(ws,launch,bundle);
-        }
-    } else { [self reply:r result:nil error:@"unsupported operation"]; return; }
+    else if([op isEqual:@"launch_app"]) { [self launchApp:r]; return; }
+    else { [self reply:r result:nil error:@"unsupported operation"]; return; }
     [self status:@"input_result" extra:@{@"operation":op,@"submitted":@(ok),@"input_diagnostics":_input.diagnostics}];
     [self reply:r result:@{@"state":@"submitted",@"delivery_verified":@NO} error:ok?nil:@"HID unavailable, invalid arguments, unsupported ASCII, or private API refused operation"];
 }
-- (BOOL)checkPixels:(CVPixelBufferRef)buffer profile:(IRBFrameProfile *)profile {
+- (BOOL)checkPixels:(CVPixelBufferRef)buffer profile:(IRBFrameProfile *)profile matches:(BOOL *)matches {
     uint64_t start=IRBNow();
     if(CVPixelBufferGetPixelFormatType(buffer)!=kCVPixelFormatType_32BGRA||
        CVPixelBufferLockBaseAddress(buffer,kCVPixelBufferLock_ReadOnly)!=kCVReturnSuccess) return NO;
@@ -263,8 +331,10 @@ static NSData *encodeJPEG(CVPixelBufferRef buffer,IRBFrameProfile *profile) {
     size_t rowBytes=width*4,stride=CVPixelBufferGetBytesPerRow(buffer);
     const uint8_t *pixels=CVPixelBufferGetBaseAddress(buffer);
     BOOL valid=pixels&&rowBytes&&height&&stride>=rowBytes&&height<=SIZE_MAX/stride;
-    if(valid) {
-        BOOL comparable=_lastPixels&&width==_lastPixelWidth&&height==_lastPixelHeight;
+    BOOL comparable=_lastPixels&&width==_lastPixelWidth&&height==_lastPixelHeight;
+    if(matches) {
+        *matches=valid&&comparable&&IRBEqualPixels(pixels,stride,_lastPixels.bytes,rowBytes,height);
+    } else if(valid) {
         if(!comparable) {
             _lastPixels=[NSMutableData dataWithLength:rowBytes*height];
             _lastPixelWidth=width;
@@ -280,13 +350,13 @@ static NSData *encodeJPEG(CVPixelBufferRef buffer,IRBFrameProfile *profile) {
     CVPixelBufferUnlockBaseAddress(buffer,kCVPixelBufferLock_ReadOnly);
     return valid;
 }
-- (CVPixelBufferRef)copyObservedFrame:(IRBFrameProfile *)profile CF_RETURNS_RETAINED {
+- (CVPixelBufferRef)copyObservedFrame:(IRBFrameProfile *)profile matches:(BOOL *)matches CF_RETURNS_RETAINED {
     // Sample on demand. The desktop viewer owns its own video pipeline.
     uint64_t start=IRBNow();
     CVPixelBufferRef buffer=[_capture copyFrame];
     profile->capture=IRBNow()-start;
     profile->render=buffer?_capture.lastRenderUs:0;
-    BOOL observed=buffer&&[self checkPixels:buffer profile:profile];
+    BOOL observed=buffer&&[self checkPixels:buffer profile:profile matches:matches];
     _captureMs=(IRBNow()-start)/1000.0;
     if(!observed) {
         if(buffer) CVPixelBufferRelease(buffer);
@@ -313,7 +383,7 @@ static NSData *encodeJPEG(CVPixelBufferRef buffer,IRBFrameProfile *profile) {
 - (void)snapshot:(NSDictionary *)r {
     if(_snapshotPending) { [self reply:r result:nil error:@"snapshot busy"]; return; }
     IRBFrameProfile profile={.started=IRBNow()};
-    CVPixelBufferRef buffer=[self copyObservedFrame:&profile];
+    CVPixelBufferRef buffer=[self copyObservedFrame:&profile matches:NULL];
     if(!buffer) { [self reply:r result:nil error:_capture.error?:@"capture unavailable"]; return; }
 
     NSString *observation=_observation;
