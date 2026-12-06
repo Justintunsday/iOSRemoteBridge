@@ -1,4 +1,5 @@
 """Pinned TLS client. Paired sessions start directly while the phone is unlocked."""
+import base64
 import hashlib
 import hmac
 import json
@@ -16,6 +17,24 @@ MOBILE_USE_SERVICE = "opencode-mobile-use"
 
 class BridgeError(RuntimeError):
     pass
+
+
+def _jpeg_response(payload):
+    size = int.from_bytes(payload[:4], "big")
+    if not 0 < size <= wire.MAX_CONTROL or not 4 <= len(payload) - 4 - size <= 1_400_000:
+        raise BridgeError("invalid binary screenshot length")
+    response = json.loads(payload[4:4 + size])
+    result = response.get("result") if isinstance(response, dict) else None
+    if (not isinstance(result, dict) or response.get("ok") is not True
+            or type(response.get("id")) is not int or response.get("op") != "get_screen_frame"
+            or result.get("mime") != "image/jpeg" or "base64" in result):
+        raise BridgeError("invalid binary screenshot metadata")
+    start = 4 + size
+    if payload[start:start + 2] != b"\xff\xd8" or payload[-2:] != b"\xff\xd9":
+        raise BridgeError("invalid JPEG markers")
+    result["base64"] = base64.b64encode(memoryview(payload)[start:]).decode("ascii")
+    return response
+
 
 class BridgeClient:
     def __init__(self, config, *, control=False, fps=30, timeout=60, video_window=3, mobile_use=False):
@@ -177,7 +196,7 @@ class BridgeClient:
                     elif header.kind == wire.PONG:
                         self.rtt_ms = (time.monotonic_ns() // 1000 - header.pts_us) / 1000
                     else:
-                        obj = json.loads(payload)
+                        obj = _jpeg_response(payload) if header.flags == wire.BINARY_JPEG else json.loads(payload)
                         if not isinstance(obj, dict): raise BridgeError("invalid server JSON")
                         if "id" in obj:
                             with self._pending_lock:
@@ -190,6 +209,8 @@ class BridgeClient:
     def request(self, op, **parameters):
         if self._stop.is_set(): raise self.error or BridgeError("connection closed")
         if "id" in parameters or "op" in parameters: raise ValueError("reserved request fields")
+        if op == "get_screen_frame" and isinstance(self.device, dict) and self.device.get("binary_snapshot") is True:
+            parameters.setdefault("jpeg_binary", True)
         result = queue.Queue(maxsize=1)
         with self._pending_lock:
             self._request += 1

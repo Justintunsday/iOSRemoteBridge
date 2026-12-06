@@ -212,9 +212,12 @@ static BOOL tokenEqual(NSString *a,NSString *b) {
         [self disconnect:reason]; return;
     }
     if(h.type==IRB_RESPONSE) {
-        NSDictionary *r=IRBDictionary(data);
-        if([r[@"event"] isEqual:@"authorized"]) _authorized=YES;
-        [self send:IRB_RESPONSE flags:0 pts:0 data:data];
+        if(!_authorized) {
+            if(h.flags) { [self disconnect:@"invalid authorization response"]; return; }
+            NSDictionary *r=IRBDictionary(data);
+            if([r[@"event"] isEqual:@"authorized"]) _authorized=YES;
+        }
+        [self send:IRB_RESPONSE flags:h.flags pts:0 data:data];
     }
 }
 @end

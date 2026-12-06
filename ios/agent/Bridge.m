@@ -1,6 +1,5 @@
 #import <UIKit/UIKit.h>
-#import <CommonCrypto/CommonDigest.h>
-#import <CoreImage/CoreImage.h>
+#import <ImageIO/ImageIO.h>
 #import <objc/message.h>
 #import <sys/socket.h>
 #import <sys/un.h>
@@ -8,43 +7,54 @@
 #import <unistd.h>
 #include <string.h>
 #import "../common/IRBLocalPeer.h"
+#import "../common/IRBFramePixels.h"
 #import "../common/IRBValidation.h"
 #import "../capture/IRBCapture.h"
 #import "../input/IRBInput.h"
 
 typedef struct {
-    uint64_t started,ready,capture,render,lock,pixels,ci,jpeg,base64,json;
+    uint64_t started,ready,capture,render,lock,pixels,image,jpeg,base64,json;
 } IRBFrameProfile;
 
 static NSDictionary *profileJSON(IRBFrameProfile p) {
     if(!p.ready) return @{};
     return @{@"started_us":@(p.started),@"ready_us":@(p.ready),
              @"capture_us":@(p.capture),@"render_us":@(p.render),@"lock_us":@(p.lock),
-             @"pixels_us":@(p.pixels),@"ci_us":@(p.ci),@"jpeg_us":@(p.jpeg),
+             @"pixels_us":@(p.pixels),@"image_us":@(p.image),@"jpeg_us":@(p.jpeg),
              @"base64_us":@(p.base64),@"json_us":@(p.json)};
 }
 
-static NSData *frameDigest(CVPixelBufferRef buffer,IRBFrameProfile *profile) {
+static NSData *encodeJPEG(CVPixelBufferRef buffer,IRBFrameProfile *profile) {
     uint64_t started=IRBNow();
-    if(CVPixelBufferGetPixelFormatType(buffer)!=kCVPixelFormatType_32BGRA||
-       CVPixelBufferLockBaseAddress(buffer,kCVPixelBufferLock_ReadOnly)!=kCVReturnSuccess) return nil;
-    uint64_t locked=IRBNow();
-    profile->lock=locked-started;
-    size_t size[]={CVPixelBufferGetWidth(buffer),CVPixelBufferGetHeight(buffer)};
-    size_t rowBytes=size[0]*4,stride=CVPixelBufferGetBytesPerRow(buffer);
-    const uint8_t *row=CVPixelBufferGetBaseAddress(buffer);
-    NSData *result=nil;
-    if(row&&rowBytes&&size[1]&&stride>=rowBytes) {
-        CC_SHA256_CTX context;
-        CC_SHA256_Init(&context);
-        CC_SHA256_Update(&context,size,sizeof(size));
-        // Alignment padding is not part of the displayed image.
-        for(size_t y=0;y<size[1];++y) CC_SHA256_Update(&context,row+y*stride,(CC_LONG)rowBytes);
-        uint8_t digest[CC_SHA256_DIGEST_LENGTH];
-        CC_SHA256_Final(digest,&context);
-        result=[NSData dataWithBytes:digest length:sizeof(digest)];
+    if(CVPixelBufferLockBaseAddress(buffer,kCVPixelBufferLock_ReadOnly)!=kCVReturnSuccess) return nil;
+    size_t width=CVPixelBufferGetWidth(buffer),height=CVPixelBufferGetHeight(buffer);
+    size_t stride=CVPixelBufferGetBytesPerRow(buffer);
+    const void *pixels=CVPixelBufferGetBaseAddress(buffer);
+    CGImageRef image=NULL;
+    if(pixels&&width&&height&&stride>=width*4&&height<=SIZE_MAX/stride) {
+        CGColorSpaceRef color=CVImageBufferGetColorSpace(buffer);
+        if(color) CGColorSpaceRetain(color); else color=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGDataProviderRef provider=CGDataProviderCreateWithData(NULL,pixels,stride*height,NULL);
+        if(provider&&color) image=CGImageCreate(width,height,8,32,stride,color,
+            kCGBitmapByteOrder32Little|kCGImageAlphaPremultipliedFirst,provider,NULL,false,kCGRenderingIntentDefault);
+        if(provider) CGDataProviderRelease(provider);
+        if(color) CGColorSpaceRelease(color);
     }
-    profile->pixels=IRBNow()-locked;
+    uint64_t prepared=IRBNow();
+    profile->image=prepared-started;
+    NSMutableData *result=image?[NSMutableData data]:nil;
+    if(image) {
+        CGImageDestinationRef destination=CGImageDestinationCreateWithData((__bridge CFMutableDataRef)result,CFSTR("public.jpeg"),1,NULL);
+        if(destination) {
+            NSDictionary *options=@{(__bridge NSString *)kCGImageDestinationLossyCompressionQuality:@0.65};
+            CGImageDestinationAddImage(destination,image,(__bridge CFDictionaryRef)options);
+            if(!CGImageDestinationFinalize(destination)) result=nil;
+            CFRelease(destination);
+        }
+        CGImageRelease(image);
+    }
+    profile->jpeg=IRBNow()-prepared;
+    // The provider borrows the pixels until the JPEG destination has been released.
     CVPixelBufferUnlockBaseAddress(buffer,kCVPixelBufferLock_ReadOnly);
     return result;
 }
@@ -56,11 +66,11 @@ static NSData *frameDigest(CVPixelBufferRef buffer,IRBFrameProfile *profile) {
     IRBLocalPeer *_peer;
     IRBCapture *_capture;
     IRBInput *_input;
-    CIContext *_ci;
     BOOL _connecting,_approved,_control,_snapshotPending;
     uint64_t _session,_deadline,_snapshots,_snapshotReuses;
     uint64_t _observationVersion;
-    NSData *_lastPixelDigest;
+    NSMutableData *_lastPixels;
+    size_t _lastPixelWidth,_lastPixelHeight;
     NSString *_observation,*_publishedObservation;
     double _captureMs,_jpegMs;
     IRBFrameProfile _snapshotProfile,_guardProfile;
@@ -120,8 +130,7 @@ static NSData *frameDigest(CVPixelBufferRef buffer,IRBFrameProfile *profile) {
     if(_gesture) { dispatch_source_cancel(_gesture); _gesture=nil; }
     [_input releaseAll];
     _capture=nil;
-    _ci=nil;
-    _lastPixelDigest=nil;
+    _lastPixels=nil;
     _observation=nil;
     _publishedObservation=nil;
     [self status:@"stopped" extra:@{@"reason":reason}];
@@ -146,7 +155,7 @@ static NSData *frameDigest(CVPixelBufferRef buffer,IRBFrameProfile *profile) {
     BOOL locked=[self locked];
     return @{@"model":[NSString stringWithUTF8String:u.machine],@"ios":UIDevice.currentDevice.systemVersion,
         @"width":@(_capture.width),@"height":@(_capture.height),@"orientation":@"natural_portrait",
-        @"service":IRB_SERVICE,@"observation_supported":@YES,@"snapshot_revalidation":@YES,
+        @"service":IRB_SERVICE,@"observation_supported":@YES,@"snapshot_revalidation":@YES,@"binary_snapshot":@YES,
         @"locked":IRBBool(locked),@"control":IRBBool(_control),
         @"input_allowed":IRBBool(_control&&!locked),@"input_status":_input.status,
         @"input_diagnostics":_input.diagnostics};
@@ -244,32 +253,62 @@ static NSData *frameDigest(CVPixelBufferRef buffer,IRBFrameProfile *profile) {
     [self status:@"input_result" extra:@{@"operation":op,@"submitted":@(ok),@"input_diagnostics":_input.diagnostics}];
     [self reply:r result:@{@"state":@"submitted",@"delivery_verified":@NO} error:ok?nil:@"HID unavailable, invalid arguments, unsupported ASCII, or private API refused operation"];
 }
+- (BOOL)checkPixels:(CVPixelBufferRef)buffer profile:(IRBFrameProfile *)profile {
+    uint64_t start=IRBNow();
+    if(CVPixelBufferGetPixelFormatType(buffer)!=kCVPixelFormatType_32BGRA||
+       CVPixelBufferLockBaseAddress(buffer,kCVPixelBufferLock_ReadOnly)!=kCVReturnSuccess) return NO;
+    uint64_t locked=IRBNow();
+    profile->lock=locked-start;
+    size_t width=CVPixelBufferGetWidth(buffer),height=CVPixelBufferGetHeight(buffer);
+    size_t rowBytes=width*4,stride=CVPixelBufferGetBytesPerRow(buffer);
+    const uint8_t *pixels=CVPixelBufferGetBaseAddress(buffer);
+    BOOL valid=pixels&&rowBytes&&height&&stride>=rowBytes&&height<=SIZE_MAX/stride;
+    if(valid) {
+        BOOL comparable=_lastPixels&&width==_lastPixelWidth&&height==_lastPixelHeight;
+        if(!comparable) {
+            _lastPixels=[NSMutableData dataWithLength:rowBytes*height];
+            _lastPixelWidth=width;
+            _lastPixelHeight=height;
+        }
+        valid=_lastPixels.mutableBytes!=NULL;
+        if(valid&&!IRBCompareAndSavePixels(pixels,stride,_lastPixels.mutableBytes,rowBytes,height,comparable)) {
+            _observationVersion=MAX(_observationVersion+1,IRBNow());
+            _observation=[NSString stringWithFormat:@"%016llx",(unsigned long long)_observationVersion];
+        }
+    }
+    profile->pixels=IRBNow()-locked;
+    CVPixelBufferUnlockBaseAddress(buffer,kCVPixelBufferLock_ReadOnly);
+    return valid;
+}
 - (CVPixelBufferRef)copyObservedFrame:(IRBFrameProfile *)profile CF_RETURNS_RETAINED {
     // Sample on demand. The desktop viewer owns its own video pipeline.
     uint64_t start=IRBNow();
     CVPixelBufferRef buffer=[_capture copyFrame];
     profile->capture=IRBNow()-start;
     profile->render=buffer?_capture.lastRenderUs:0;
-    NSData *digest=buffer?frameDigest(buffer,profile):nil;
+    BOOL observed=buffer&&[self checkPixels:buffer profile:profile];
     _captureMs=(IRBNow()-start)/1000.0;
-    if(!digest) {
+    if(!observed) {
         if(buffer) CVPixelBufferRelease(buffer);
         return NULL;
     }
-    if(![_lastPixelDigest isEqualToData:digest]) {
-        _lastPixelDigest=digest;
-        _observationVersion=MAX(_observationVersion+1,IRBNow());
-        _observation=[NSString stringWithFormat:@"%016llx",(unsigned long long)_observationVersion];
-    }
     return buffer;
 }
-- (void)replySnapshot:(NSDictionary *)request result:(NSDictionary *)result profile:(IRBFrameProfile)profile {
+- (void)replySnapshot:(NSDictionary *)request result:(NSDictionary *)result jpeg:(NSData *)jpeg profile:(IRBFrameProfile)profile {
     uint64_t started=IRBNow();
     NSData *packet=IRBJSON(IRBReply(request,result,nil));
+    if(jpeg) {
+        uint8_t prefix[4]; irb_put32(prefix,(uint32_t)packet.length);
+        NSMutableData *binary=[NSMutableData dataWithCapacity:sizeof(prefix)+packet.length+jpeg.length];
+        [binary appendBytes:prefix length:sizeof(prefix)];
+        [binary appendData:packet];
+        [binary appendData:jpeg];
+        packet=binary;
+    }
     profile.ready=IRBNow();
     profile.json=profile.ready-started;
     _snapshotProfile=profile;
-    [_peer send:IRB_RESPONSE flags:0 pts:_session data:packet];
+    [_peer send:IRB_RESPONSE flags:jpeg?IRB_BINARY_JPEG:0 pts:_session data:packet];
 }
 - (void)snapshot:(NSDictionary *)r {
     if(_snapshotPending) { [self reply:r result:nil error:@"snapshot busy"]; return; }
@@ -284,38 +323,35 @@ static NSData *frameDigest(CVPixelBufferRef buffer,IRBFrameProfile *profile) {
         ++_snapshots;
         ++_snapshotReuses;
         _jpegMs=0;
-        [self replySnapshot:r result:@{@"unchanged":@YES,@"observation":observation} profile:profile];
+        [self replySnapshot:r result:@{@"unchanged":@YES,@"observation":observation} jpeg:nil profile:profile];
         return;
     }
     _snapshotPending=YES;
-    if(!_ci) _ci=[CIContext contextWithOptions:@{kCIContextUseSoftwareRenderer:@NO,kCIContextCacheIntermediates:@NO}];
-    CIContext *context=_ci;
+    BOOL binary=[r[@"jpeg_binary"] isEqual:@YES];
     int width=(int)CVPixelBufferGetWidth(buffer),height=(int)CVPixelBufferGetHeight(buffer);
     uint64_t session=_session;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{ @autoreleasepool {
         uint64_t started=IRBNow();
         IRBFrameProfile timing=profile;
-        CIImage *image=[CIImage imageWithCVPixelBuffer:buffer];
-        CGImageRef cg=[context createCGImage:image fromRect:image.extent];
-        uint64_t converted=IRBNow();
-        NSData *jpeg=cg?UIImageJPEGRepresentation([UIImage imageWithCGImage:cg],.65):nil;
-        uint64_t compressed=IRBNow();
-        if(cg) CGImageRelease(cg);
+        NSData *jpeg=encodeJPEG(buffer,&timing);
         CVPixelBufferRelease(buffer);
         uint64_t encoding=IRBNow();
-        NSString *encoded=jpeg.length<=1400000?[jpeg base64EncodedStringWithOptions:0]:nil;
+        BOOL valid=jpeg.length>0&&jpeg.length<=1400000;
+        NSString *encoded=valid&&!binary?[jpeg base64EncodedStringWithOptions:0]:nil;
         uint64_t finished=IRBNow();
-        timing.ci=converted-started; timing.jpeg=compressed-converted; timing.base64=finished-encoding;
+        timing.base64=binary?0:finished-encoding;
         double elapsed=(finished-started)/1000.0;
         dispatch_async(dispatch_get_main_queue(),^{
             self->_snapshotPending=NO;
             if(session!=self->_session||![self checkSession]) return;
             self->_jpegMs=elapsed;
-            if(!encoded.length) { [self reply:r result:nil error:@"JPEG unavailable or exceeds response limit"]; return; }
+            if(!valid||(!binary&&!encoded.length)) { [self reply:r result:nil error:@"JPEG unavailable or exceeds response limit"]; return; }
             ++self->_snapshots;
             self->_publishedObservation=observation;
-            [self replySnapshot:r result:@{@"mime":@"image/jpeg",@"base64":encoded,@"width":@(width),
-                 @"height":@(height),@"orientation":@"natural_portrait",@"observation":observation} profile:timing];
+            NSMutableDictionary *result=[@{@"mime":@"image/jpeg",@"width":@(width),@"height":@(height),
+                 @"orientation":@"natural_portrait",@"observation":observation} mutableCopy];
+            if(encoded) result[@"base64"]=encoded;
+            [self replySnapshot:r result:result jpeg:binary?jpeg:nil profile:timing];
         });
     }});
 }

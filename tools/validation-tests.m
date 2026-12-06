@@ -1,4 +1,5 @@
 #import "../ios/common/IRBValidation.h"
+#import "../ios/common/IRBFramePixels.h"
 #include <stdio.h>
 #include <stdlib.h>
 static void require(BOOL value) { if(!value) { fprintf(stderr,"command validation failed\n"); exit(1); } }
@@ -23,6 +24,9 @@ int main(void) { @autoreleasepool {
     require(IRBValidateMobileUseRequest(@{@"op":@"get_screen_frame",@"id":@1}));
     require(IRBValidateMobileUseRequest(@{@"op":@"insert_text",@"id":@1,@"text":@"你好 😀"}));
     NSString *observation=@"00000000abcdef01";
+    require(IRBValidateMobileUseRequest(@{@"op":@"get_screen_frame",@"id":@1,@"jpeg_binary":@YES}));
+    require(!IRBValidateMobileUseRequest(@{@"op":@"get_screen_frame",@"id":@1,@"jpeg_binary":@1}));
+    require(!IRBValidateMobileUseRequest(@{@"op":@"tap",@"id":@1,@"x":@.5,@"y":@.3,@"jpeg_binary":@YES}));
     require(IRBValidateMobileUseRequest(@{@"op":@"get_screen_frame",@"id":@1,@"known_observation":observation}));
     require(!IRBValidateMobileUseRequest(@{@"op":@"tap",@"id":@1,@"x":@.5,@"y":@.3,@"known_observation":observation}));
     require(IRBValidateMobileUseRequest(@{@"op":@"tap",@"id":@1,@"x":@.5,@"y":@.3,@"observation":observation}));
@@ -71,6 +75,16 @@ int main(void) { @autoreleasepool {
     ];
     for(NSDictionary *r in bad) require(!IRBValidateRequest(r,NO));
     require(IRBDictionary(nil)==nil);
+    uint8_t frame[]={1,2,3,4,90,91,5,6,7,8,92,93}, saved[8];
+    require(!IRBCompareAndSavePixels(frame,6,saved,4,2,false));
+    require(IRBCompareAndSavePixels(frame,6,saved,4,2,true));
+    frame[4]=0; frame[11]=0;
+    require(IRBCompareAndSavePixels(frame,6,saved,4,2,true));
+    frame[9]=0;
+    require(!IRBCompareAndSavePixels(frame,6,saved,4,2,true));
+    require(IRBCompareAndSavePixels(frame,6,saved,4,2,true));
+    frame[0]=0;
+    require(!IRBCompareAndSavePixels(frame,6,saved,4,2,true));
     require(IRBDictionary([@"[]" dataUsingEncoding:NSUTF8StringEncoding])==nil);
     for(NSString *error in @[@"",@"simulated rejection"]) {
         NSDictionary *reply=IRBDictionary(IRBJSON(IRBReply(@{@"id":@42},@{@"state":@"submitted"},error.length?error:nil)));

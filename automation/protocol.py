@@ -9,6 +9,7 @@ START, STOP, CREDIT = 128, 129, 130
 MAX_PAYLOAD = 8 * 1024 * 1024
 MAX_CONTROL = 65536
 MAX_RESPONSE = 2 * 1024 * 1024
+BINARY_JPEG = 2
 TYPES = {AUTH, CONTROL, RESPONSE, VIDEO, PING, PONG, START, STOP, CREDIT}
 
 @dataclass(frozen=True)
@@ -31,7 +32,8 @@ def unpack(raw):
     magic, version, kind, flags, reserved, size, seq, pts = HEADER.unpack(raw)
     if magic != b"IRB1" or version != 1 or reserved or kind not in TYPES:
         raise ValueError("invalid frame header")
-    if flags & ~1 or (flags and kind != VIDEO):
+    allowed_flags = 1 if kind == VIDEO else BINARY_JPEG if kind == RESPONSE else 0
+    if flags & ~allowed_flags:
         raise ValueError("invalid frame flags")
     limit = MAX_PAYLOAD if kind == VIDEO else MAX_RESPONSE if kind == RESPONSE else MAX_CONTROL
     if size > limit:

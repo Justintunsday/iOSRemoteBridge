@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 from automation import BridgeClient, BridgeError
 from automation import protocol as p
-from automation.client import MOBILE_USE_SERVICE
+from automation.client import MOBILE_USE_SERVICE, _jpeg_response
 from automation.opencode import configuration
 from tools.provision import provision
 
@@ -25,7 +25,7 @@ class TLSTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls): cls.temp.cleanup()
 
-    def server(self, *, mobile_use_folder=None, drop_handshake=False):
+    def server(self, *, mobile_use_folder=None, drop_handshake=False, binary_snapshot=False):
         listener = socket.socket()
         listener.bind(("127.0.0.1", 0)); listener.listen(1); listener.settimeout(5)
         self.addCleanup(listener.close)
@@ -52,15 +52,17 @@ class TLSTests(unittest.TestCase):
                     observed["auth"] = True
                     observed["video_window"] = auth.get("video_window", 1)
                     if h.kind != p.AUTH or auth["token"] != config["token"]: return
-                    def send(kind, seq, payload, pts=0):
+                    def send(kind, seq, payload, pts=0, flags=0):
                         body = json.dumps(payload).encode() if isinstance(payload, dict) else payload
-                        packet = p.Header(kind, 0, len(body), seq, pts).pack() + body
+                        packet = p.Header(kind, flags, len(body), seq, pts).pack() + body
                         # Split both the header and payload across writes.
                         for i in range(0, len(packet), 7): sock.sendall(packet[i:i+7])
                     send(p.RESPONSE, 1, {"event": "authenticated"})
                     device = {"model": "SIMULATOR"}
                     if mobile_use_folder:
                         device["service"] = MOBILE_USE_SERVICE
+                    if binary_snapshot:
+                        device["binary_snapshot"] = True
                     send(p.RESPONSE, 2, {"event": "authorized", "device": device})
                     seq = 2
                     if not mobile_use_folder:
@@ -83,8 +85,16 @@ class TLSTests(unittest.TestCase):
                             elif request["op"] == "reject":
                                 send(p.RESPONSE, seq, {"id": request["id"], "ok": False, "error": "owner declined"})
                             elif request["op"] == "get_screen_frame" and mobile_use_folder:
-                                send(p.RESPONSE, seq, {"id": request["id"], "ok": True, "result":
-                                     {"mime": "image/jpeg", "base64": "/9j/2Q=="}})
+                                result = {"mime": "image/jpeg"}
+                                reply = {"id": request["id"], "op": request["op"], "ok": True, "result": result}
+                                if binary_snapshot and request.get("jpeg_binary") is True:
+                                    metadata = json.dumps(reply).encode()
+                                    observed["binary_received"] = True
+                                    send(p.RESPONSE, seq, len(metadata).to_bytes(4, "big") + metadata + b"\xff\xd8\xff\xd9",
+                                         flags=p.BINARY_JPEG)
+                                else:
+                                    result["base64"] = "/9j/2Q=="
+                                    send(p.RESPONSE, seq, reply)
                             else:
                                 send(p.RESPONSE, seq, {"id": request["id"], "ok": True, "result": {"echo": request["op"]}})
             except (OSError, EOFError, ValueError) as exc: observed["error"] = type(exc).__name__
@@ -167,6 +177,24 @@ class TLSTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "requires its own pairing"):
                     BridgeClient(invalid, mobile_use=True).connect()
             connect.assert_not_called()
+
+    def test_binary_snapshot_and_legacy_request_have_identical_results(self):
+        folder = Path(self.temp.name) / "binary-snapshot"
+        provision("127.0.0.1", folder)
+        config, observed = self.server(mobile_use_folder=folder, binary_snapshot=True)
+        with BridgeClient(config, mobile_use=True, timeout=5) as client:
+            self.assertEqual(client.request("get_screen_frame"), {"mime": "image/jpeg", "base64": "/9j/2Q=="})
+            self.assertTrue(observed["binary_received"])
+            self.assertEqual(client.request("get_screen_frame", jpeg_binary=False),
+                             {"mime": "image/jpeg", "base64": "/9j/2Q=="})
+
+    def test_binary_screenshot_requires_bounded_metadata_and_jpeg_markers(self):
+        reply = {"id": 1, "op": "get_screen_frame", "ok": True, "result": {"mime": "image/jpeg"}}
+        metadata = json.dumps(reply).encode()
+        prefix = len(metadata).to_bytes(4, "big")
+        for payload in (b"", b"\xff" * 8, prefix + metadata + b"bad!", prefix + metadata + b"\xff\xd8\xff"):
+            with self.assertRaises(BridgeError):
+                _jpeg_response(payload)
 
     def test_out_of_order_response_fails_pending_rpc(self):
         config, _ = self.server()

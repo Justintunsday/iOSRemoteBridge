@@ -42,6 +42,8 @@ static inline BOOL IRBValidateRequest(NSDictionary *r,BOOL internal) {
         if([key isEqual:@"id"]||[key isEqual:@"op"]||[fields containsObject:key]) continue;
         if([key isEqual:@"observation"]&&IRBObservationInput(op)&&IRBValidObservation(r[key])) continue;
         if([key isEqual:@"known_observation"]&&[op isEqual:@"get_screen_frame"]&&IRBValidObservation(r[key])) continue;
+        if([key isEqual:@"jpeg_binary"]&&[op isEqual:@"get_screen_frame"]&&IRBNumber(r[key])&&
+           CFGetTypeID((__bridge CFTypeRef)r[key])==CFBooleanGetTypeID()) continue;
         return NO;
     }
     for(NSString *key in fields) {

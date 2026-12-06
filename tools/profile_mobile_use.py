@@ -29,7 +29,8 @@ def stages(profile, start, end):
     if not start <= native_start <= native_ready <= end:
         raise ValueError("profile and client must use the same device monotonic clock")
     parts = {key[:-3]: profile[key] for key in
-             ("render_us", "lock_us", "pixels_us", "ci_us", "jpeg_us", "base64_us", "json_us")}
+             ("render_us", "lock_us", "pixels_us", "jpeg_us", "base64_us", "json_us")}
+    parts["image"] = profile.get("image_us", profile.get("ci_us"))
     parts["capture_other"] = profile["capture_us"] - parts["render"]
     parts["native_other"] = native_ready - native_start - sum(parts.values())
     parts["request_transport"] = native_start - start
@@ -49,14 +50,14 @@ def summary(records):
     }
 
 
-def profile(client, samples):
+def profile(client, samples, snapshot_args):
     groups = {name: [] for name in ("full", "unchanged", "changed", "guard_ok", "guard_stale")}
     versions = set()
     data_sizes = []
     for i in range(samples + 3):
-        full, start, end = call(client, "get_screen_frame")
+        full, start, end = call(client, "get_screen_frame", **snapshot_args)
         full_stages = stages(client.request("get_performance_stats")["snapshot_profile"], start, end)
-        checked, start, end = call(client, "get_screen_frame", known_observation=full["observation"])
+        checked, start, end = call(client, "get_screen_frame", known_observation=full["observation"], **snapshot_args)
         check_stages = stages(client.request("get_performance_stats")["snapshot_profile"], start, end)
         guard, start, end = call(client, "insert_text", text="", observation=checked["observation"])
         guard_stages = stages(client.request("get_performance_stats")["guard_profile"], start, end)
@@ -79,11 +80,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True)
     parser.add_argument("--samples", type=int, default=32)
+    parser.add_argument("--legacy-wire", action="store_true", help="request Base64 JSON from a binary-capable device")
     args = parser.parse_args()
     if args.samples < 1:
         parser.error("--samples must be positive")
     with BridgeClient(args.config, control=True, mobile_use=True, timeout=15) as client:
-        print(json.dumps(profile(client, args.samples)), flush=True)
+        args_for_snapshot = {"jpeg_binary": False} if args.legacy_wire else {}
+        print(json.dumps(profile(client, args.samples, args_for_snapshot)), flush=True)
 
 
 if __name__ == "__main__":

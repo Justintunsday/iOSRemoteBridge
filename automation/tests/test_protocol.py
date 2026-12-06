@@ -21,6 +21,13 @@ class ProtocolTests(unittest.TestCase):
             bad = bytearray(valid); bad[index] = value
             with self.assertRaises(ValueError): p.unpack(bad)
 
+    def test_binary_jpeg_flag_only_allowed_on_responses(self):
+        header = p.Header(p.RESPONSE, p.BINARY_JPEG, 128, 1)
+        self.assertEqual(p.unpack(header.pack()), header)
+        for kind, flags in ((p.CONTROL, p.BINARY_JPEG), (p.VIDEO, p.BINARY_JPEG), (p.RESPONSE, 3)):
+            with self.assertRaises(ValueError):
+                p.Header(kind, flags, 128, 1).pack()
+
     def test_coordinate_rotation_and_validation(self):
         for rotation in (0, 90, 180, 270):
             for point in ((0, 0), (1, 1), (.2, .3)):
