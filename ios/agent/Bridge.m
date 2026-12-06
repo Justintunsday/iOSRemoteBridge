@@ -12,9 +12,24 @@
 #import "../capture/IRBCapture.h"
 #import "../input/IRBInput.h"
 
-static NSData *frameDigest(CVPixelBufferRef buffer) {
+typedef struct {
+    uint64_t started,ready,capture,render,lock,pixels,ci,jpeg,base64,json;
+} IRBFrameProfile;
+
+static NSDictionary *profileJSON(IRBFrameProfile p) {
+    if(!p.ready) return @{};
+    return @{@"started_us":@(p.started),@"ready_us":@(p.ready),
+             @"capture_us":@(p.capture),@"render_us":@(p.render),@"lock_us":@(p.lock),
+             @"pixels_us":@(p.pixels),@"ci_us":@(p.ci),@"jpeg_us":@(p.jpeg),
+             @"base64_us":@(p.base64),@"json_us":@(p.json)};
+}
+
+static NSData *frameDigest(CVPixelBufferRef buffer,IRBFrameProfile *profile) {
+    uint64_t started=IRBNow();
     if(CVPixelBufferGetPixelFormatType(buffer)!=kCVPixelFormatType_32BGRA||
        CVPixelBufferLockBaseAddress(buffer,kCVPixelBufferLock_ReadOnly)!=kCVReturnSuccess) return nil;
+    uint64_t locked=IRBNow();
+    profile->lock=locked-started;
     size_t size[]={CVPixelBufferGetWidth(buffer),CVPixelBufferGetHeight(buffer)};
     size_t rowBytes=size[0]*4,stride=CVPixelBufferGetBytesPerRow(buffer);
     const uint8_t *row=CVPixelBufferGetBaseAddress(buffer);
@@ -29,6 +44,7 @@ static NSData *frameDigest(CVPixelBufferRef buffer) {
         CC_SHA256_Final(digest,&context);
         result=[NSData dataWithBytes:digest length:sizeof(digest)];
     }
+    profile->pixels=IRBNow()-locked;
     CVPixelBufferUnlockBaseAddress(buffer,kCVPixelBufferLock_ReadOnly);
     return result;
 }
@@ -47,6 +63,7 @@ static NSData *frameDigest(CVPixelBufferRef buffer) {
     NSData *_lastPixelDigest;
     NSString *_observation,*_publishedObservation;
     double _captureMs,_jpegMs;
+    IRBFrameProfile _snapshotProfile,_guardProfile;
     dispatch_source_t _gesture;
 }
 - (void)status:(NSString *)state extra:(NSDictionary *)extra {
@@ -152,6 +169,7 @@ static NSData *frameDigest(CVPixelBufferRef buffer) {
         }
         _control=[IRBDictionary(data)[@"control"] isEqual:@YES];
         _snapshots=0; _snapshotReuses=0; _captureMs=0; _jpegMs=0;
+        _snapshotProfile=(IRBFrameProfile){0}; _guardProfile=(IRBFrameProfile){0};
         _approved=YES;
         [self status:@"paired_session_started" extra:@{@"control":IRBBool(_control)}];
         [self send:@{@"event":@"authorized",@"device":[self info]}];
@@ -172,7 +190,8 @@ static NSData *frameDigest(CVPixelBufferRef buffer) {
     if([op isEqual:@"get_performance_stats"]) {
         NSProcessInfo *process=NSProcessInfo.processInfo;
         [self reply:r result:@{@"snapshots":@(_snapshots),@"snapshot_reuses":@(_snapshotReuses),@"capture_ms_last":@(_captureMs),
-            @"jpeg_ms_last":@(_jpegMs),@"thermal_state":@(process.thermalState),
+            @"jpeg_ms_last":@(_jpegMs),@"snapshot_profile":profileJSON(_snapshotProfile),@"guard_profile":profileJSON(_guardProfile),
+            @"thermal_state":@(process.thermalState),
             @"low_power_mode":IRBBool(process.lowPowerModeEnabled)} error:nil]; return;
     }
     if([op isEqual:@"get_screen_frame"]) { [self snapshot:r]; return; }
@@ -184,7 +203,10 @@ static NSData *frameDigest(CVPixelBufferRef buffer) {
             [self reply:r result:nil error:@"stale_observation"]; return;
         }
         // Check live pixels on the main queue immediately before starting input.
-        CVPixelBufferRef buffer=[self copyObservedFrame];
+        IRBFrameProfile profile={.started=IRBNow()};
+        CVPixelBufferRef buffer=[self copyObservedFrame:&profile];
+        profile.ready=IRBNow();
+        _guardProfile=profile;
         if(!buffer) { [self reply:r result:nil error:@"observation_unavailable"]; return; }
         CVPixelBufferRelease(buffer);
         if(![expected isEqualToString:_observation]) {
@@ -222,11 +244,13 @@ static NSData *frameDigest(CVPixelBufferRef buffer) {
     [self status:@"input_result" extra:@{@"operation":op,@"submitted":@(ok),@"input_diagnostics":_input.diagnostics}];
     [self reply:r result:@{@"state":@"submitted",@"delivery_verified":@NO} error:ok?nil:@"HID unavailable, invalid arguments, unsupported ASCII, or private API refused operation"];
 }
-- (CVPixelBufferRef)copyObservedFrame CF_RETURNS_RETAINED {
+- (CVPixelBufferRef)copyObservedFrame:(IRBFrameProfile *)profile CF_RETURNS_RETAINED {
     // Sample on demand. The desktop viewer owns its own video pipeline.
     uint64_t start=IRBNow();
     CVPixelBufferRef buffer=[_capture copyFrame];
-    NSData *digest=buffer?frameDigest(buffer):nil;
+    profile->capture=IRBNow()-start;
+    profile->render=buffer?_capture.lastRenderUs:0;
+    NSData *digest=buffer?frameDigest(buffer,profile):nil;
     _captureMs=(IRBNow()-start)/1000.0;
     if(!digest) {
         if(buffer) CVPixelBufferRelease(buffer);
@@ -239,9 +263,18 @@ static NSData *frameDigest(CVPixelBufferRef buffer) {
     }
     return buffer;
 }
+- (void)replySnapshot:(NSDictionary *)request result:(NSDictionary *)result profile:(IRBFrameProfile)profile {
+    uint64_t started=IRBNow();
+    NSData *packet=IRBJSON(IRBReply(request,result,nil));
+    profile.ready=IRBNow();
+    profile.json=profile.ready-started;
+    _snapshotProfile=profile;
+    [_peer send:IRB_RESPONSE flags:0 pts:_session data:packet];
+}
 - (void)snapshot:(NSDictionary *)r {
     if(_snapshotPending) { [self reply:r result:nil error:@"snapshot busy"]; return; }
-    CVPixelBufferRef buffer=[self copyObservedFrame];
+    IRBFrameProfile profile={.started=IRBNow()};
+    CVPixelBufferRef buffer=[self copyObservedFrame:&profile];
     if(!buffer) { [self reply:r result:nil error:_capture.error?:@"capture unavailable"]; return; }
 
     NSString *observation=_observation;
@@ -251,7 +284,7 @@ static NSData *frameDigest(CVPixelBufferRef buffer) {
         ++_snapshots;
         ++_snapshotReuses;
         _jpegMs=0;
-        [self reply:r result:@{@"unchanged":@YES,@"observation":observation} error:nil];
+        [self replySnapshot:r result:@{@"unchanged":@YES,@"observation":observation} profile:profile];
         return;
     }
     _snapshotPending=YES;
@@ -261,13 +294,19 @@ static NSData *frameDigest(CVPixelBufferRef buffer) {
     uint64_t session=_session;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{ @autoreleasepool {
         uint64_t started=IRBNow();
+        IRBFrameProfile timing=profile;
         CIImage *image=[CIImage imageWithCVPixelBuffer:buffer];
         CGImageRef cg=[context createCGImage:image fromRect:image.extent];
+        uint64_t converted=IRBNow();
         NSData *jpeg=cg?UIImageJPEGRepresentation([UIImage imageWithCGImage:cg],.65):nil;
+        uint64_t compressed=IRBNow();
         if(cg) CGImageRelease(cg);
         CVPixelBufferRelease(buffer);
+        uint64_t encoding=IRBNow();
         NSString *encoded=jpeg.length<=1400000?[jpeg base64EncodedStringWithOptions:0]:nil;
-        double elapsed=(IRBNow()-started)/1000.0;
+        uint64_t finished=IRBNow();
+        timing.ci=converted-started; timing.jpeg=compressed-converted; timing.base64=finished-encoding;
+        double elapsed=(finished-started)/1000.0;
         dispatch_async(dispatch_get_main_queue(),^{
             self->_snapshotPending=NO;
             if(session!=self->_session||![self checkSession]) return;
@@ -275,8 +314,8 @@ static NSData *frameDigest(CVPixelBufferRef buffer) {
             if(!encoded.length) { [self reply:r result:nil error:@"JPEG unavailable or exceeds response limit"]; return; }
             ++self->_snapshots;
             self->_publishedObservation=observation;
-            [self reply:r result:@{@"mime":@"image/jpeg",@"base64":encoded,@"width":@(width),
-                 @"height":@(height),@"orientation":@"natural_portrait",@"observation":observation} error:nil];
+            [self replySnapshot:r result:@{@"mime":@"image/jpeg",@"base64":encoded,@"width":@(width),
+                 @"height":@(height),@"orientation":@"natural_portrait",@"observation":observation} profile:timing];
         });
     }});
 }

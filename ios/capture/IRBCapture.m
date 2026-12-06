@@ -5,6 +5,7 @@
 #import <objc/message.h>
 #import <mach/mach.h>
 #import <CoreImage/CoreImage.h>
+#include <time.h>
 // Historical/independent callers declare a void return; do not fabricate a
 // kern_return_t success value from the return register of this private API.
 typedef void (*RenderDisplay)(mach_port_t,CFStringRef,IOSurfaceRef,int,int);
@@ -59,7 +60,9 @@ typedef void (*RenderDisplay)(mach_port_t,CFStringRef,IOSurfaceRef,int,int);
     if(CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(NULL,_pool,(__bridge CFDictionaryRef)aux,&pb)) return NULL;
     IOSurfaceRef surface=CVPixelBufferGetIOSurface(pb);
     if(!surface) { _error=@"pixel buffer has no IOSurface"; CVPixelBufferRelease(pb); return NULL; }
+    uint64_t rendered=clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     _render(MACH_PORT_NULL,(__bridge CFStringRef)_displayName,surface,0,0);
+    _lastRenderUs=(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)-rendered)/1000;
     /* No screenshot fallback, black-frame substitution, secure-layer flags or
        protected-content entitlements. A symbol resolving does not verify pixels. */
     if(!_scaledPool) return pb;

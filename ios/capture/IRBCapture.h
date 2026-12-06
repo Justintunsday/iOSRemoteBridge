@@ -3,6 +3,7 @@
 @interface IRBCapture : NSObject
 @property(nonatomic,readonly) int width;
 @property(nonatomic,readonly) int height;
+@property(nonatomic,readonly) uint64_t lastRenderUs;
 @property(nonatomic,readonly) NSString *error;
 - (BOOL)prepareWithScale:(double)scale;
 /* Caller owns +1; no buffer is reused while VideoToolbox holds a reference. */
