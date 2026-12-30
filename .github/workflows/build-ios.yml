@@ -58,6 +58,9 @@ jobs:
           chmod +x ios/layout/DEBIAN/postinst ios/layout/DEBIAN/prerm
           mkdir -p dist/roothide dist/rootless
 
+          expected_version="$(awk '$1 == "Version:" {print $2}' ios/control)"
+          test -n "$expected_version"
+
           build_and_verify() {
             local scheme="$1"
             local expected_arch="$2"
@@ -73,8 +76,9 @@ jobs:
             local package="${packages[0]}"
             test "$(dpkg-deb -f "$package" Package)" = io.github.justintunsday.iosremotebridge.opencode
             test "$(dpkg-deb -f "$package" Architecture)" = "$expected_arch"
+            test "$(dpkg-deb -f "$package" Version)" = "$expected_version"
             case "$package" in
-              *"_${expected_arch}.deb") ;;
+              *"_${expected_version}_${expected_arch}.deb") ;;
               *) echo "Unexpected package filename: $package" >&2; exit 1 ;;
             esac
 
@@ -165,10 +169,12 @@ jobs:
               fi
             done
             cp "$package" "$out/"
-            shasum -a 256 "$out/"*.deb | tee "$logs/SHA256SUMS.txt"
+            (cd "$out" && shasum -a 256 *.deb > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
+            cp "$out/SHA256SUMS" "$logs/SHA256SUMS.txt"
             cat > "$logs/BUILD_STATUS.txt" <<EOF
           BUILD_PASSED (UNVERIFIED ON DEVICE)
           scheme=$scheme
+          version=$expected_version
           architecture=$expected_arch
           package=$(basename "$package")
           note=Offline CI compilation and package integrity checks passed; physical/vPhone iOS 26.6.2 runtime behavior is NOT verified by CI.
@@ -181,13 +187,17 @@ jobs:
         if: success()
         with:
           name: ios-opencode-mobile-use-roothide-deb
-          path: dist/roothide/*.deb
+          path: |
+            dist/roothide/*.deb
+            dist/roothide/SHA256SUMS
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: success()
         with:
           name: ios-opencode-mobile-use-rootless-deb
-          path: dist/rootless/*.deb
+          path: |
+            dist/rootless/*.deb
+            dist/rootless/SHA256SUMS
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()
