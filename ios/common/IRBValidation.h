@@ -6,6 +6,18 @@ static inline BOOL IRBFiniteNumber(id value,double minimum,double maximum,BOOL i
     double n=[value doubleValue];
     return isfinite(n)&&n>=minimum&&n<=maximum&&(!integer||floor(n)==n);
 }
+static inline BOOL IRBValidObservation(id value) {
+    if(![value isKindOfClass:NSString.class]||[value length]!=16) return NO;
+    for(NSUInteger i=0;i<16;++i) {
+        unichar c=[value characterAtIndex:i];
+        if(!(c>='0'&&c<='9')&&!(c>='a'&&c<='f')) return NO;
+    }
+    return YES;
+}
+static inline BOOL IRBObservationInput(NSString *op) {
+    return [op isEqual:@"tap"]||[op isEqual:@"double_tap"]||[op isEqual:@"long_press"]||
+           [op isEqual:@"swipe"]||[op isEqual:@"type_text"]||[op isEqual:@"insert_text"];
+}
 /* Validate again in SpringBoard, even after daemon validation. No untrusted
    object may receive numeric/string selectors before its type is checked. */
 static inline BOOL IRBValidateRequest(NSDictionary *r,BOOL internal) {
@@ -26,7 +38,16 @@ static inline BOOL IRBValidateRequest(NSDictionary *r,BOOL internal) {
         @"key":@[@"usage"],@"launch_app":@[@"bundle_id"],@"configure":@[@"bitrate",@"fps",@"scale"]
     }; });
     NSString *op=r[@"op"]; NSArray *fields=schemas[op]; if(!fields) return NO;
-    for(id key in r) if(![key isEqual:@"id"]&&![key isEqual:@"op"]&&![fields containsObject:key]) return NO;
+    for(id key in r) {
+        if([key isEqual:@"id"]||[key isEqual:@"op"]||[fields containsObject:key]) continue;
+        if([key isEqual:@"observation"]&&IRBObservationInput(op)&&IRBValidObservation(r[key])) continue;
+        if([key isEqual:@"wait_for_observation_ms"]&&([op isEqual:@"tap"]||[op isEqual:@"swipe"])&&
+           IRBValidObservation(r[@"observation"])&&IRBFiniteNumber(r[key],1,2000,YES)) continue;
+        if([key isEqual:@"known_observation"]&&[op isEqual:@"get_screen_frame"]&&IRBValidObservation(r[key])) continue;
+        if([key isEqual:@"jpeg_binary"]&&[op isEqual:@"get_screen_frame"]&&IRBNumber(r[key])&&
+           CFGetTypeID((__bridge CFTypeRef)r[key])==CFBooleanGetTypeID()) continue;
+        return NO;
+    }
     for(NSString *key in fields) {
         if([op isEqual:@"configure"]&&([key isEqual:@"fps"]||[key isEqual:@"scale"])) continue;
         if(!r[key]) return NO;
@@ -50,4 +71,16 @@ static inline BOOL IRBValidateRequest(NSDictionary *r,BOOL internal) {
     if([op isEqual:@"insert_text"]&&!IRBValidLiteralText(r[@"text"])) return NO;
     if(r[@"bundle_id"]&&(![r[@"bundle_id"] isKindOfClass:NSString.class]||[r[@"bundle_id"] length]<1||[r[@"bundle_id"] length]>255)) return NO;
     return YES;
+}
+
+static inline BOOL IRBValidateMobileUseRequest(NSDictionary *request) {
+    if(!IRBValidateRequest(request,NO)) return NO;
+    static NSSet<NSString *> *operations;
+    static dispatch_once_t once;
+    dispatch_once(&once,^{ operations=[NSSet setWithArray:@[
+        @"get_device_info",@"get_screen_frame",@"get_orientation",@"get_connection_status",
+        @"get_performance_stats",@"disconnect",@"tap",@"double_tap",@"long_press",@"swipe",
+        @"type_text",@"insert_text",@"press_home",@"launch_app"
+    ]]; });
+    return [operations containsObject:request[@"op"]];
 }

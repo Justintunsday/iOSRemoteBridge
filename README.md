@@ -1,5 +1,18 @@
 # iOSRemoteBridge
 
+## OpenCode mobile-use
+
+This branch builds the dedicated iPhone service for OpenCode CLI's
+`mobile-use` skill. Install its rootless package alongside the main
+package and pair it on port 7444. It captures JPEGs on demand and has its own
+TLS session. Both services can view the same iPhone while sharing its screen
+and input focus. Follow [OpenCode mobile-use setup](docs/OPENCODE_MOBILE_USE.md).
+
+The streaming package for the Windows and iOS viewers described below comes
+from the [main branch](https://github.com/Justintunsday/iOSRemoteBridge/tree/main).
+
+## Main branch viewer
+
 High-performance iOS jailbreak remote desktop and AI automation with
 hardware-accelerated video streaming and system-wide input control.
 

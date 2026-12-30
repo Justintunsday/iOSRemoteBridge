@@ -1,8 +1,10 @@
 """Dependency-free MCP stdio entry point for Python 3.9+, including iOS hosts."""
 import argparse
+from functools import partial
 import json
 import sys
-from .mcp_tools import DeviceAdapter as Adapter, TOOLS, screen_image
+from .client import BridgeClient
+from .mcp_tools import DeviceAdapter as Adapter, TOOLS
 
 VERSIONS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"}
 MAX_LINE = 65536
@@ -53,8 +55,10 @@ class Server:
                     raise ValueError("tool name must be a string")
                 value = self.adapter.call(name, params.get("arguments", {}))
                 if name == "get_screen_frame":
-                    encoded = screen_image(value)
-                    content = [{"type": "image", "mimeType": "image/jpeg", "data": encoded}]
+                    content = [
+                        {"type": "image", "mimeType": value["mime"], "data": value["base64"]},
+                        {"type": "text", "text": json.dumps({"observation": value["observation"]})},
+                    ]
                 else:
                     content = [{"type": "text", "text": json.dumps(value, ensure_ascii=False, allow_nan=False)}]
                 result = {"content": content, "isError": False}
@@ -95,8 +99,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True)
     parser.add_argument("--control", action="store_true")
+    parser.add_argument("--mobile-use", action="store_true",
+                        help="require the dedicated OpenCode pairing and service identity")
     args = parser.parse_args()
-    Server(Adapter(args.config, args.control)).serve(sys.stdin.buffer, sys.stdout.buffer)
+    factory = partial(BridgeClient, mobile_use=True) if args.mobile_use else None
+    Server(Adapter(args.config, args.control, factory=factory)).serve(sys.stdin.buffer, sys.stdout.buffer)
 
 
 if __name__ == "__main__":

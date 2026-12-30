@@ -1,5 +1,10 @@
 # Automation interface
 
+For the dedicated OpenCode package, follow [OpenCode mobile-use setup](OPENCODE_MOBILE_USE.md).
+It serves the 14 mobile-use tools and provides screenshots on demand. The video,
+native mouse and viewer quality operations below describe the main branch's
+streaming package.
+
 The stdlib Python client uses the same pinned TLS connection as the GUI. It
 holds one approved session, pumps/acknowledges video in a background reader and
 matches JSON RPC results by request ID. It does not automatically retry an

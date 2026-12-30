@@ -1,87 +1,213 @@
 name: build-ios
 on:
   push:
-    branches: [main, 'feature/**', 'codex/**']
-    paths: ['ios/**', 'shared/**', 'automation/**', 'skills/**', '.github/workflows/build-ios.yml']
+    branches: [main, 'feature/**', 'codex/**', 'port/**']
+    paths: ['ios/**', 'shared/**', 'automation/**', 'skills/**', 'tools/validation-tests.m', '.github/workflows/build-ios.yml']
   pull_request:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  rootless:
-    runs-on: macos-15
+  ios-packages:
+    name: ios-roothide-and-rootless
+    runs-on: macos-26
     timeout-minutes: 30
     env:
       THEOS: ${{ github.workspace }}/.theos-toolchain
     steps:
       - uses: actions/checkout@v4
+      - name: Select Xcode 26.2 if installed
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build-logs/roothide build-logs/rootless
+          if [ -d "/Applications/Xcode_26.2.app" ]; then
+            sudo xcode-select -s /Applications/Xcode_26.2.app/Contents/Developer
+          fi
+          xcode-select -p | tee build-logs/roothide/xcode-select.txt build-logs/rootless/xcode-select.txt
+          xcodebuild -version | tee build-logs/roothide/xcode.txt build-logs/rootless/xcode.txt
+          xcrun --sdk iphoneos --show-sdk-version | tee build-logs/roothide/sdk.txt build-logs/rootless/sdk.txt
       - name: Install build dependencies
         run: brew install ldid dpkg make
-      - name: Install pinned Theos
+      - name: Install pinned roothide/theos
         shell: bash
         run: |
           set -euo pipefail
           git init "$THEOS"
-          git -C "$THEOS" remote add origin https://github.com/theos/theos.git
-          git -C "$THEOS" fetch --depth=1 origin 6e7b8c40e0f5f9f5b2377800dc1e42cd2560d24a
+          git -C "$THEOS" remote add origin https://github.com/roothide/theos.git
+          git -C "$THEOS" fetch --depth=1 origin 2ca47f3a9f40a39fc0f0d4c582adf6b4ddf21b0e
           git -C "$THEOS" checkout --detach FETCH_HEAD
-          git -C "$THEOS" submodule update --init --recursive --depth=1
-      - name: Compile and package with Xcode iPhoneOS SDK
+          git -C "$THEOS" submodule update --init --recursive --depth=1 || git -C "$THEOS" submodule update --init --recursive
+      - name: Static check maintainer scripts
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p build-logs
-          xcodebuild -version | tee build-logs/xcode.txt
-          export SYSROOT="$(xcrun --sdk iphoneos --show-sdk-path)"
-          xcrun --sdk iphoneos --show-sdk-version | tee build-logs/sdk.txt
-          chmod +x ios/layout/DEBIAN/postinst ios/layout/DEBIAN/prerm
-          gmake -C ios package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless 2>&1 | tee build-logs/ios-build.log
+          sh -n ios/layout/DEBIAN/postinst
+          sh -n ios/layout/DEBIAN/prerm
       - name: Test production command validator on the macOS host
         shell: bash
         run: |
           set -euo pipefail
           clang -fobjc-arc -Wall -Wextra -Werror -framework Foundation tools/validation-tests.m -o validation-tests
-          ./validation-tests | tee build-logs/validation-tests.log
-      - name: Inspect actual package contents
+          ./validation-tests | tee build-logs/roothide/validation-tests.log build-logs/rootless/validation-tests.log
+      - name: Build and verify roothide (iphoneos-arm64e) and rootless (iphoneos-arm64) packages
         shell: bash
         run: |
           set -euo pipefail
-          dpkg-deb --info ios/packages/*.deb | tee build-logs/package-info.txt
-          dpkg-deb --contents ios/packages/*.deb | tee build-logs/package-files.txt
-          grep -q 'var/jb/usr/bin/iosremotebridged' build-logs/package-files.txt
-          grep -q 'var/jb/Library/MobileSubstrate/DynamicLibraries/IRBSpringBoard.dylib' build-logs/package-files.txt
-          grep -q 'var/jb/usr/lib/iosremotebridge/automation/mcp_stdio.py' build-logs/package-files.txt
-          grep -q 'var/jb/usr/lib/iosremotebridge/skills/ios-computer-use/SKILL.md' build-logs/package-files.txt
-          grep -q 'var/jb/usr/lib/iosremotebridge/skills/ios-computer-use/references/backend.md' build-logs/package-files.txt
-          dpkg-deb --extract ios/packages/*.deb extracted-package
-          python3 -S - <<'PY'
-          import json, pathlib, subprocess, sys
-          root = pathlib.Path('extracted-package/var/jb/usr/lib/iosremotebridge').resolve()
-          assert root.is_dir(), 'Python backend missing from the rootless install path'
-          assert (root / 'skills/ios-computer-use/SKILL.md').read_text().startswith('---\nname: ios-computer-use\n')
-          assert not pathlib.Path('extracted-package/var/jb/var/jb').exists(), 'Duplicated rootless prefix'
+          export SYSROOT="$(xcrun --sdk iphoneos --show-sdk-path)"
+          chmod +x ios/layout/DEBIAN/postinst ios/layout/DEBIAN/prerm
+          mkdir -p dist/roothide dist/rootless
+
+          expected_version="$(awk '$1 == "Version:" {print $2}' ios/control)"
+          test -n "$expected_version"
+
+          build_and_verify() {
+            local scheme="$1"
+            local expected_arch="$2"
+            local logs="build-logs/$scheme"
+            local out="dist/$scheme"
+
+            echo "=== Building scheme=$scheme expected_arch=$expected_arch ==="
+            rm -rf ios/.theos ios/daemon/.theos ios/agent/.theos ios/packages extracted-package
+            gmake -C ios package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME="$scheme" 2>&1 | tee "$logs/ios-build.log"
+
+            local packages=(ios/packages/*.deb)
+            test "${#packages[@]}" = 1
+            local package="${packages[0]}"
+            test "$(dpkg-deb -f "$package" Package)" = io.github.justintunsday.iosremotebridge.opencode
+            test "$(dpkg-deb -f "$package" Architecture)" = "$expected_arch"
+            test "$(dpkg-deb -f "$package" Version)" = "$expected_version"
+            case "$package" in
+              *"_${expected_version}_${expected_arch}.deb") ;;
+              *) echo "Unexpected package filename: $package" >&2; exit 1 ;;
+            esac
+
+            dpkg-deb --info "$package" | tee "$logs/package-info.txt"
+            dpkg-deb --contents "$package" | tee "$logs/package-files.txt"
+            dpkg-deb --extract "$package" extracted-package
+
+            BUILD_SCHEME="$scheme" LOGS_DIR="$logs" python3 -S - <<'PY'
+          import json, os, pathlib, plistlib, subprocess, sys
+          scheme = os.environ['BUILD_SCHEME']
+          logs_dir = pathlib.Path(os.environ['LOGS_DIR'])
+          extracted = pathlib.Path('extracted-package').resolve()
+          if scheme == 'roothide':
+              assert not (extracted / 'var/jb').exists(), 'RootHide package must not contain var/jb/'
+              contents = (logs_dir / 'package-files.txt').read_text()
+              assert 'var/jb' not in contents, 'RootHide package archive must not contain var/jb paths'
+              base = extracted
+              expected_program = '/usr/bin/iosremotebridge-opencoded'
+          else:
+              base = (extracted / 'var/jb').resolve()
+              assert base.is_dir(), 'Rootless package must stage under var/jb/'
+              expected_program = '/var/jb/usr/bin/iosremotebridge-opencoded'
+
+          root = base / 'usr/lib/iosremotebridge-opencode'
+          package = 'io.github.justintunsday.iosremotebridge.opencode'
+          plist_path = base / f'Library/LaunchDaemons/{package}.plist'
+          job = plistlib.loads(plist_path.read_bytes())
+          assert job['Label'] == package
+          assert job['UserName'] == 'mobile'
+          assert job['GroupName'] == 'mobile'
+          assert job['Umask'] == 63
+          assert job['ProgramArguments'] == [expected_program], f"Unexpected ProgramArguments: {job['ProgramArguments']}"
+          assert job['StandardOutPath'] == '/var/mobile/Library/iOSRemoteBridgeOpenCode/daemon.log'
+          assert job['StandardErrorPath'] == '/var/mobile/Library/iOSRemoteBridgeOpenCode/daemon.log'
+          assert (base / 'usr/bin/iosremotebridge-opencoded').is_file()
+          assert (base / 'Library/MobileSubstrate/DynamicLibraries/IRBOpenCodeSpringBoard.plist').is_file()
+          assert (root / 'automation/paths.py').is_file()
+          assert (root / 'skills/mobile-use/SKILL.md').read_text().startswith('---\nname: mobile-use\n')
+          assert (root / 'skills/mobile-use/references/backend.md').is_file()
+          for path in ('usr/bin/iosremotebridged', 'usr/lib/iosremotebridge', 'usr/share/doc/iosremotebridge',
+                       'Library/LaunchDaemons/io.github.justintunsday.iosremotebridge.plist',
+                       'Library/MobileSubstrate/DynamicLibraries/IRBSpringBoard.plist',
+                       'Library/MobileSubstrate/DynamicLibraries/IRBSpringBoard.dylib', 'var/jb'):
+              assert not (base / path).exists(), f'Overlapping package path: {path}'
           messages = [
               {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {'protocolVersion': '2025-11-25'}},
               {'jsonrpc': '2.0', 'method': 'notifications/initialized'},
               {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'},
           ]
-          p = subprocess.run([sys.executable, '-S', '-m', 'automation.mcp_stdio', '--config', 'absent.json'],
+          p = subprocess.run([sys.executable, '-S', '-m', 'automation.mcp_stdio', '--mobile-use', '--config', 'absent.json'],
                              cwd=root, input='\n'.join(json.dumps(m) for m in messages)+'\n',
                              capture_output=True, text=True, timeout=10, check=True)
           assert len(json.loads(p.stdout.splitlines()[1])['result']['tools']) == 14
           PY
-          lipo -info extracted-package/var/jb/usr/bin/iosremotebridged | tee build-logs/daemon-architectures.txt
-          lipo -info extracted-package/var/jb/Library/MobileSubstrate/DynamicLibraries/IRBSpringBoard.dylib | tee build-logs/bridge-architectures.txt
-          grep -q 'arm64e' build-logs/bridge-architectures.txt
-          otool -L extracted-package/var/jb/Library/MobileSubstrate/DynamicLibraries/IRBSpringBoard.dylib | tee build-logs/bridge-linkage.txt
+
+            local prefix="extracted-package"
+            if [ "$scheme" = "rootless" ]; then
+              prefix="extracted-package/var/jb"
+            fi
+            local daemon="$prefix/usr/bin/iosremotebridge-opencoded"
+            local dylib="$prefix/Library/MobileSubstrate/DynamicLibraries/IRBOpenCodeSpringBoard.dylib"
+            lipo -info "$daemon" | tee "$logs/daemon-architectures.txt"
+            lipo -info "$dylib" | tee "$logs/bridge-architectures.txt"
+            if [ "$scheme" = "roothide" ]; then
+              grep -q 'arm64e' "$logs/daemon-architectures.txt"
+            else
+              grep -q 'arm64' "$logs/daemon-architectures.txt"
+            fi
+            grep -q 'arm64e' "$logs/bridge-architectures.txt"
+            otool -l "$daemon" > "$logs/daemon-load-commands.txt"
+            otool -l "$dylib" > "$logs/bridge-load-commands.txt"
+            grep -Eq 'platform (2|IOS)\b' "$logs/daemon-load-commands.txt"
+            grep -Eq 'platform (2|IOS)\b' "$logs/bridge-load-commands.txt"
+            grep -q 'LC_CODE_SIGNATURE' "$logs/daemon-load-commands.txt"
+            grep -q 'LC_CODE_SIGNATURE' "$logs/bridge-load-commands.txt"
+            ldid -e "$daemon" | tee "$logs/daemon-entitlements.plist"
+            grep -q 'platform-application' "$logs/daemon-entitlements.plist"
+            grep -q 'com.apple.private.security.container-required' "$logs/daemon-entitlements.plist"
+            codesign -dvv "$dylib" 2>&1 | tee "$logs/bridge-codesign.txt"
+            otool -L "$daemon" | tee "$logs/daemon-linkage.txt"
+            otool -L "$dylib" | tee "$logs/bridge-linkage.txt"
+            strings -a "$dylib" > "$logs/bridge-strings.txt"
+            for class in Bridge Capture Input LocalPeer; do
+              grep -Fxq "IRBOpenCode$class" "$logs/bridge-strings.txt"
+              if grep -Fxq "IRB$class" "$logs/bridge-strings.txt"; then
+                echo "SpringBoard class overlaps with main: IRB$class" >&2
+                exit 1
+              fi
+            done
+            cp "$package" "$out/"
+            (cd "$out" && shasum -a 256 *.deb > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
+            cp "$out/SHA256SUMS" "$logs/SHA256SUMS.txt"
+            cat > "$logs/BUILD_STATUS.txt" <<EOF
+          BUILD_PASSED (UNVERIFIED ON DEVICE)
+          scheme=$scheme
+          version=$expected_version
+          architecture=$expected_arch
+          package=$(basename "$package")
+          note=Offline CI compilation and package integrity checks passed; physical/vPhone iOS 26.6.2 runtime behavior is NOT verified by CI.
+          EOF
+          }
+
+          build_and_verify roothide iphoneos-arm64e
+          build_and_verify rootless iphoneos-arm64
       - uses: actions/upload-artifact@v4
         if: success()
         with:
-          name: ios-rootless-deb
-          path: ios/packages/*.deb
+          name: ios-opencode-mobile-use-roothide-deb
+          path: |
+            dist/roothide/*.deb
+            dist/roothide/SHA256SUMS
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: ios-opencode-mobile-use-rootless-deb
+          path: |
+            dist/rootless/*.deb
+            dist/rootless/SHA256SUMS
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: ios-build-logs
-          path: build-logs/
+          name: ios-build-logs-roothide
+          path: build-logs/roothide/
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ios-build-logs-rootless
+          path: build-logs/rootless/
+
+

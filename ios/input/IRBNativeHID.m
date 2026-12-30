@@ -25,7 +25,8 @@ typedef int32_t (*ObjectRelease)(uint32_t);
 }
 - (instancetype)init {
     if((self=[super init])) {
-        void *h=dlopen("/System/Library/Frameworks/IOKit.framework/IOKit",RTLD_NOW);
+        void *h=dlopen("/System/Library/Frameworks/IOKit.framework/IOKit",RTLD_LAZY|RTLD_NOLOAD);
+        if(!h) h=dlopen("/System/Library/Frameworks/IOKit.framework/IOKit",RTLD_NOW);
         if(!h) h=dlopen("/System/Library/PrivateFrameworks/IOKit.framework/IOKit",RTLD_NOW);
         if(h) {
             _iokit=h;
@@ -37,6 +38,7 @@ typedef int32_t (*ObjectRelease)(uint32_t);
         _error=@"native HID device has not been started";
     } return self;
 }
+- (BOOL)symbolsAvailable { return _create!=NULL&&_report!=NULL; }
 - (BOOL)active {
     for(unsigned i=0;i<IRB_HID_DEVICE_COUNT;++i) if(!_devices[i]) return NO;
     return YES;
@@ -44,20 +46,26 @@ typedef int32_t (*ObjectRelease)(uint32_t);
 - (NSString *)error { return _error; }
 - (void)probeCreationFailure {
     NSMutableDictionary *probe=[NSMutableDictionary new];
-    CFMutableDictionaryRef (*matching)(const char *)=dlsym(_iokit,"IOServiceMatching");
-    uint32_t (*find)(uint32_t,CFDictionaryRef)=dlsym(_iokit,"IOServiceGetMatchingService");
-    int32_t (*openService)(uint32_t,uint32_t,uint32_t,uint32_t *)=dlsym(_iokit,"IOServiceOpen");
-    int32_t (*closeService)(uint32_t)=dlsym(_iokit,"IOServiceClose");
-    if(matching&&find&&openService&&closeService&&_objectRelease) {
-        uint32_t service=find(0,matching("IOHIDResource")),connection=0;
-        probe[@"resource_found"]=IRBBool(service!=0);
-        if(service) {
-            int32_t code=openService(service,mach_task_self(),0,&connection);
-            probe[@"open_result"]=[NSString stringWithFormat:@"0x%08x",(unsigned)code];
-            if(connection) closeService(connection); _objectRelease(service);
+    probe[@"iokit_loaded"]=IRBBool(_iokit!=NULL);
+    probe[@"symbols_available"]=IRBBool(self.symbolsAvailable);
+    if(_iokit) {
+        CFMutableDictionaryRef (*matching)(const char *)=dlsym(_iokit,"IOServiceMatching");
+        uint32_t (*find)(uint32_t,CFDictionaryRef)=dlsym(_iokit,"IOServiceGetMatchingService");
+        int32_t (*openService)(uint32_t,uint32_t,uint32_t,uint32_t *)=dlsym(_iokit,"IOServiceOpen");
+        int32_t (*closeService)(uint32_t)=dlsym(_iokit,"IOServiceClose");
+        if(matching&&find&&openService&&closeService&&_objectRelease) {
+            CFMutableDictionaryRef match=matching("IOHIDResource");
+            uint32_t service=match?find(0,match):0,connection=0;
+            probe[@"resource_found"]=IRBBool(service!=0);
+            if(service) {
+                int32_t code=openService(service,mach_task_self(),0,&connection);
+                probe[@"open_result"]=[NSString stringWithFormat:@"0x%08x",(unsigned)code];
+                if(connection) closeService(connection); _objectRelease(service);
+            }
         }
     }
-    void *security=dlopen("/System/Library/Frameworks/Security.framework/Security",RTLD_NOW);
+    void *security=dlopen("/System/Library/Frameworks/Security.framework/Security",RTLD_LAZY|RTLD_NOLOAD);
+    if(!security) security=dlopen("/System/Library/Frameworks/Security.framework/Security",RTLD_LAZY|RTLD_LOCAL);
     CFTypeRef (*taskCreate)(CFAllocatorRef)=security?dlsym(security,"SecTaskCreateFromSelf"):NULL;
     CFTypeRef (*entitlement)(CFTypeRef,CFStringRef,CFErrorRef *)=security?dlsym(security,"SecTaskCopyValueForEntitlement"):NULL;
     if(taskCreate&&entitlement) {

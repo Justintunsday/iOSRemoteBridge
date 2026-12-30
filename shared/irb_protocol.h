@@ -10,6 +10,7 @@ extern "C" {
 #define IRB_MAX_PAYLOAD (8u * 1024u * 1024u)
 #define IRB_MAX_CONTROL 65536u
 #define IRB_MAX_RESPONSE (2u * 1024u * 1024u)
+#define IRB_BINARY_JPEG 2u
 enum { IRB_AUTH=1, IRB_CONTROL=2, IRB_RESPONSE=3, IRB_VIDEO=4,
        IRB_PING=5, IRB_PONG=6, IRB_START=128, IRB_STOP=129, IRB_CREDIT=130,
        IRB_HID=131 }; // Local IPC only; never accepted from the network.
@@ -31,8 +32,8 @@ static inline int irb_unpack(const uint8_t *p, size_t n, irb_header *h) {
        p[5]!=IRB_PING&&p[5]!=IRB_PONG&&p[5]!=IRB_START&&p[5]!=IRB_STOP&&p[5]!=IRB_CREDIT&&p[5]!=IRB_HID) return 0;
     h->type=p[5]; h->flags=p[6]; h->length=irb_get32(p+8); h->sequence=irb_get32(p+12);
     h->pts_us=((uint64_t)irb_get32(p+16)<<32)|irb_get32(p+20);
-    if(h->flags & ~1u) return 0;
-    if(h->type!=IRB_VIDEO && h->flags) return 0;
+    if(h->type==IRB_VIDEO ? h->flags>1u :
+       h->flags && (h->type!=IRB_RESPONSE||h->flags!=IRB_BINARY_JPEG)) return 0;
     return h->length<=IRB_MAX_PAYLOAD && (h->type==IRB_VIDEO||
       h->length<=(h->type==IRB_RESPONSE?IRB_MAX_RESPONSE:IRB_MAX_CONTROL));
 }

@@ -22,6 +22,10 @@ int main() {
     a.length=IRB_MAX_CONTROL; irb_pack(b.data(),a); check(irb_unpack(b.data(),b.size(),&out));
     a.type=IRB_HID; irb_pack(b.data(),a); check(irb_unpack(b.data(),b.size(),&out));
     a.length=IRB_MAX_CONTROL+1; irb_pack(b.data(),a); check(!irb_unpack(b.data(),b.size(),&out));
+    a={IRB_RESPONSE,IRB_BINARY_JPEG,128,1,0}; irb_pack(b.data(),a); check(irb_unpack(b.data(),b.size(),&out));
+    b[5]=IRB_CONTROL; check(!irb_unpack(b.data(),b.size(),&out));
+    b[5]=IRB_VIDEO; check(!irb_unpack(b.data(),b.size(),&out));
+    b[5]=IRB_RESPONSE; b[6]=3; check(!irb_unpack(b.data(),b.size(),&out));
     double x=0,y=0;
     check(irb_unrotate(.2,.3,90,&x,&y)&&fabs(x-.3)<1e-9&&fabs(y-.8)<1e-9);
     check(irb_unrotate(.2,.3,270,&x,&y)&&fabs(x-.7)<1e-9&&fabs(y-.2)<1e-9);

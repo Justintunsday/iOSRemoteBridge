@@ -2,6 +2,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 @interface IRBInput : NSObject
 @property(nonatomic,readonly) BOOL ready;
+@property(nonatomic,readonly) BOOL touchSymbolsAvailable;
 @property(nonatomic,readonly) BOOL literalTextReady;
 @property(nonatomic,readonly) NSString *status;
 @property(nonatomic,readonly) NSDictionary *diagnostics;

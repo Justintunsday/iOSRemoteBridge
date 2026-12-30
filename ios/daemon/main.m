@@ -3,9 +3,12 @@
 #import <Security/Security.h>
 #import <Security/SecProtocolOptions.h>
 #import <CommonCrypto/CommonDigest.h>
+#import <mach-o/dyld.h>
 #import <sys/socket.h>
 #import <sys/un.h>
 #import <sys/stat.h>
+#import <sys/utsname.h>
+#import <errno.h>
 #import <fcntl.h>
 #import <unistd.h>
 #import <signal.h>
@@ -13,8 +16,6 @@
 #include <string.h>
 #import "../common/IRBLocalPeer.h"
 #import "../common/IRBValidation.h"
-#import "../input/IRBNativeHID.h"
-#include "../../shared/irb_frame_window.h"
 
 static NSData *privateFile(NSString *path,NSUInteger max) {
     int fd=open(path.fileSystemRepresentation,O_RDONLY|O_NOFOLLOW);
@@ -34,7 +35,176 @@ static BOOL tokenEqual(NSString *a,NSString *b) {
     volatile unsigned diff=0; for(int i=0;i<CC_SHA256_DIGEST_LENGTH;++i) diff|=ah[i]^bh[i];
     return diff==0;
 }
+static BOOL configIsValid(NSDictionary *config) {
+    if(!config) return NO;
+    NSString *token=config[@"token"],*pass=config[@"p12_password"];
+    NSNumber *port=config[@"port"];
+    if(![config[@"service"] isEqual:IRB_SERVICE]||
+       ![token isKindOfClass:NSString.class]||token.length!=64||![pass isKindOfClass:NSString.class]||pass.length<32||
+       !IRBFiniteNumber(port,1024,65535,YES)||port.intValue==7443) return NO;
+    if(config[@"allow_loopback_tls"]&&!IRBIsJSONBoolean(config[@"allow_loopback_tls"])) return NO;
+    if(config[@"loopback_only"]&&!IRBIsJSONBoolean(config[@"loopback_only"])) return NO;
+    return YES;
+}
+static BOOL probeSymbolInFramework(const char *path,const char *symbol) {
+    void *handle=dlopen(path,RTLD_LAZY|RTLD_NOLOAD);
+    if(!handle) handle=dlopen(path,RTLD_LAZY|RTLD_LOCAL);
+    return handle&&dlsym(handle,symbol)!=NULL;
+}
+static BOOL probeClassInFramework(const char *path,NSString *className) {
+    if(NSClassFromString(className)) return YES;
+    if(path) {
+        void *handle=dlopen(path,RTLD_LAZY|RTLD_NOLOAD);
+        if(!handle) handle=dlopen(path,RTLD_LAZY|RTLD_LOCAL);
+        (void)handle;
+    }
+    return NSClassFromString(className)!=Nil;
+}
+static NSDictionary *probeSelfEntitlements(void) {
+    NSMutableDictionary *result=[NSMutableDictionary dictionary];
+    void *security=dlopen("/System/Library/Frameworks/Security.framework/Security",RTLD_LAZY|RTLD_NOLOAD);
+    if(!security) security=dlopen("/System/Library/Frameworks/Security.framework/Security",RTLD_LAZY|RTLD_LOCAL);
+    CFTypeRef (*taskCreate)(CFAllocatorRef)=security?dlsym(security,"SecTaskCreateFromSelf"):NULL;
+    CFTypeRef (*copyEnt)(CFTypeRef,CFStringRef,CFErrorRef *)=security?dlsym(security,"SecTaskCopyValueForEntitlement"):NULL;
+    if(!taskCreate||!copyEnt) return result;
+    CFTypeRef task=taskCreate(NULL);
+    if(!task) return result;
+    NSArray<NSString *> *keys=@[
+        @"platform-application",
+        @"com.apple.private.security.container-required",
+        @"com.apple.private.security.no-sandbox",
+        @"com.apple.hid.manager.user-access-device"
+    ];
+    for(NSString *key in keys) {
+        CFTypeRef value=copyEnt(task,(__bridge CFStringRef)key,NULL);
+        if(value) {
+            if(CFGetTypeID(value)==CFBooleanGetTypeID()) result[key]=IRBBool(CFEqual(value,kCFBooleanTrue));
+            else result[key]=[NSString stringWithFormat:@"%@",(__bridge id)value];
+            CFRelease(value);
+        } else {
+            result[key]=NSNull.null;
+        }
+    }
+    CFRelease(task);
+    return result;
+}
+static int runProbe(void) {
+    struct utsname u; memset(&u,0,sizeof(u)); uname(&u);
+    NSOperatingSystemVersion v=NSProcessInfo.processInfo.operatingSystemVersion;
+    NSString *iosVersion=[NSString stringWithFormat:@"%ld.%ld.%ld",(long)v.majorVersion,(long)v.minorVersion,(long)v.patchVersion];
+    char exePath[PATH_MAX]={0}; uint32_t exeSize=sizeof(exePath);
+    if(_NSGetExecutablePath(exePath,&exeSize)!=0) exePath[0]='\0';
+
+    NSDictionary *bootstrap=IRBResolveJBRootInfo();
+    NSString *stateDir=IRBStateDirectory();
+    NSString *socketPath=IRBSocketPath();
+    NSString *configPath=IRBStatePath(@"device-config.json");
+    NSString *p12Path=IRBStatePath(@"server.p12");
+    NSString *bridgeStatusPath=IRBStatePath(@"bridge-status.json");
+
+    struct stat dirStat; BOOL dirExists=lstat(stateDir.fileSystemRepresentation,&dirStat)==0&&S_ISDIR(dirStat.st_mode);
+    BOOL dirSecure=dirExists&&dirStat.st_uid==getuid()&&!(dirStat.st_mode&0077);
+    struct stat sockStat; BOOL sockExists=lstat(socketPath.fileSystemRepresentation,&sockStat)==0&&S_ISSOCK(sockStat.st_mode);
+    BOOL sockSecure=sockExists&&sockStat.st_uid==getuid()&&!(sockStat.st_mode&0077);
+
+    NSDictionary *config=IRBDictionary(privateFile(configPath,IRB_MAX_CONTROL));
+    BOOL validConfig=configIsValid(config);
+    BOOL p12Present=privateFile(p12Path,65536)!=nil;
+    BOOL allowLoopback=validConfig&&([config[@"allow_loopback_tls"] isEqual:@YES]||[config[@"loopback_only"] isEqual:@YES]);
+    BOOL loopbackOnly=validConfig&&[config[@"loopback_only"] isEqual:@YES];
+
+    NSDictionary *bridgeStatus=IRBDictionary(privateFile(bridgeStatusPath,IRB_MAX_CONTROL));
+    NSMutableDictionary *bridgeProbe=[@{
+        @"status_file_loaded":IRBBool(bridgeStatus!=nil),
+        @"socket_exists":IRBBool(sockExists),
+        @"socket_secure":IRBBool(sockSecure)
+    } mutableCopy];
+    if(bridgeStatus) {
+        if([bridgeStatus[@"state"] isKindOfClass:NSString.class]) bridgeProbe[@"state"]=bridgeStatus[@"state"];
+        if(IRBNumber(bridgeStatus[@"updated"])) {
+            double age=[NSDate.date timeIntervalSince1970]-[bridgeStatus[@"updated"] doubleValue];
+            bridgeProbe[@"status_age_seconds"]=@(age);
+        }
+        if(IRBNumber(bridgeStatus[@"pid"])) {
+            pid_t sbPid=(pid_t)[bridgeStatus[@"pid"] intValue];
+            BOOL alive=sbPid>0&&(kill(sbPid,0)==0||errno==EPERM);
+            bridgeProbe[@"springboard_pid"]=@(sbPid);
+            bridgeProbe[@"springboard_pid_alive"]=IRBBool(alive);
+        }
+        for(NSString *field in @[@"daemon_connected",@"locked",@"capabilities",@"capture_diagnostics",
+                                 @"input_diagnostics",@"springboard_diagnostics",@"frontmostBundleID"]) {
+            if(bridgeStatus[field]) bridgeProbe[field]=bridgeStatus[field];
+        }
+    }
+
+    NSDictionary *localSymbols=@{
+        @"quartzcore_CARenderServerRenderDisplay":IRBBool(probeSymbolInFramework("/System/Library/Frameworks/QuartzCore.framework/QuartzCore","CARenderServerRenderDisplay")),
+        @"quartzcore_CADisplay":IRBBool(probeClassInFramework("/System/Library/Frameworks/QuartzCore.framework/QuartzCore",@"CADisplay")),
+        @"iokit_IOHIDEventSystemClientCreate":IRBBool(probeSymbolInFramework("/System/Library/Frameworks/IOKit.framework/IOKit","IOHIDEventSystemClientCreate")),
+        @"iokit_IOHIDEventSystemClientDispatchEvent":IRBBool(probeSymbolInFramework("/System/Library/Frameworks/IOKit.framework/IOKit","IOHIDEventSystemClientDispatchEvent")),
+        @"iokit_IOHIDEventCreateDigitizerEvent":IRBBool(probeSymbolInFramework("/System/Library/Frameworks/IOKit.framework/IOKit","IOHIDEventCreateDigitizerEvent")),
+        @"iokit_IOHIDEventCreateDigitizerFingerEvent":IRBBool(probeSymbolInFramework("/System/Library/Frameworks/IOKit.framework/IOKit","IOHIDEventCreateDigitizerFingerEvent")),
+        @"iokit_IOHIDEventCreateUnicodeEvent":IRBBool(probeSymbolInFramework("/System/Library/Frameworks/IOKit.framework/IOKit","IOHIDEventCreateUnicodeEvent")),
+        @"backboard_BKSHIDEventSetDigitizerInfo":IRBBool(probeSymbolInFramework("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices","BKSHIDEventSetDigitizerInfo")),
+        @"coreservices_LSApplicationWorkspace":IRBBool(probeClassInFramework("/System/Library/Frameworks/CoreServices.framework/CoreServices",@"LSApplicationWorkspace")),
+        @"frontboard_FBSSystemService":IRBBool(probeClassInFramework("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices",@"FBSSystemService"))
+    };
+
+    NSDictionary *report=@{
+        @"service":IRB_SERVICE,
+        @"mode":@"probe",
+        @"verification_status":@"RUNTIME_PROBE_ONLY",
+        @"os":@{
+            @"machine":[NSString stringWithUTF8String:u.machine],
+            @"darwin_release":[NSString stringWithUTF8String:u.release],
+            @"ios_version":iosVersion,
+            @"ios_build":IRBKernelOSVersion()
+        },
+        @"process":@{
+            @"pid":@(getpid()),
+            @"uid":@(getuid()),
+            @"euid":@(geteuid()),
+            @"gid":@(getgid()),
+            @"is_mobile_uid":IRBBool(getuid()==501),
+            @"is_root":IRBBool(getuid()==0||geteuid()==0),
+            @"executable_path":[NSString stringWithUTF8String:exePath],
+            @"entitlements":probeSelfEntitlements()
+        },
+        @"bootstrap":bootstrap,
+        @"paths":@{
+            @"state_dir":stateDir,
+            @"state_dir_exists":IRBBool(dirExists),
+            @"state_dir_secure":IRBBool(dirSecure),
+            @"socket_path":socketPath,
+            @"socket_exists":IRBBool(sockExists),
+            @"config_path":configPath,
+            @"config_present":IRBBool(access(configPath.fileSystemRepresentation,F_OK)==0),
+            @"config_valid":IRBBool(validConfig),
+            @"p12_present":IRBBool(p12Present),
+            @"bridge_status_path":bridgeStatusPath,
+            @"bridge_status_present":IRBBool(access(bridgeStatusPath.fileSystemRepresentation,F_OK)==0)
+        },
+        @"network":@{
+            @"port":validConfig?config[@"port"]:@0,
+            @"allow_loopback_tls":IRBBool(allowLoopback),
+            @"loopback_only":IRBBool(loopbackOnly)
+        },
+        @"springboard_bridge":bridgeProbe,
+        @"daemon_local_symbol_probe":localSymbols
+    };
+    NSError *jsonError=nil;
+    NSData *output=[NSJSONSerialization dataWithJSONObject:report options:NSJSONWritingPrettyPrinted|NSJSONWritingSortedKeys error:&jsonError];
+    if(!output) {
+        fprintf(stderr,"[IRB] Failed to encode probe JSON: %s\n",jsonError.localizedDescription.UTF8String);
+        return 1;
+    }
+    fwrite(output.bytes,1,output.length,stdout);
+    fputc('\n',stdout);
+    return 0;
+}
 @interface IRBServer : NSObject
+@property(nonatomic) BOOL cliAllowLoopback;
+@property(nonatomic) BOOL cliLoopbackOnly;
 - (BOOL)start;
 @end
 @implementation IRBServer {
@@ -46,23 +216,19 @@ static BOOL tokenEqual(NSString *a,NSString *b) {
     uint32_t _rx,_tx;
     uint64_t _generation,_cooldown,_connectedAt,_lastActivity,_rateStart;
     NSUInteger _pendingBytes,_commands;
-    BOOL _authenticated,_authorized;
-    irb_frame_window _videoWindow;
-    double _frameCycleMs;
-    int _adaptiveBitrate,_bitrateCeiling;
-    uint64_t _lastAdapt;
+    BOOL _authenticated,_authorized,_allowLoopback,_loopbackOnly;
     int _localSocket;
-    IRBNativeHID *_nativeHID;
 }
 - (BOOL)start {
-    _config=IRBDictionary(privateFile(IRB_DIRECTORY @"/device-config.json",IRB_MAX_CONTROL));
-    NSString *token=_config[@"token"],*pass=_config[@"p12_password"];
-    NSNumber *port=_config[@"port"];
-    if(![token isKindOfClass:NSString.class]||token.length!=64||![pass isKindOfClass:NSString.class]||pass.length<32||
-       ![port isKindOfClass:NSNumber.class]||port.intValue<1024||port.intValue>65535) {
-        NSLog(@"[IRB] Missing/invalid private configuration (must be owner-only mode 0600)."); return NO;
+    _config=IRBDictionary(privateFile(IRBStatePath(@"device-config.json"),IRB_MAX_CONTROL));
+    if(!configIsValid(_config)) {
+        NSLog(@"[IRB] Missing/invalid OpenCode pairing in %@ (requires mode 0600 and a dedicated port).",IRBStateDirectory()); return NO;
     }
-    NSData *p12=privateFile(IRB_DIRECTORY @"/server.p12",65536); CFArrayRef items=NULL;
+    NSString *pass=_config[@"p12_password"];
+    NSNumber *port=_config[@"port"];
+    _loopbackOnly=_cliLoopbackOnly||[_config[@"loopback_only"] isEqual:@YES];
+    _allowLoopback=_loopbackOnly||_cliAllowLoopback||[_config[@"allow_loopback_tls"] isEqual:@YES];
+    NSData *p12=privateFile(IRBStatePath(@"server.p12"),65536); CFArrayRef items=NULL;
     OSStatus status=p12?SecPKCS12Import((__bridge CFDataRef)p12,
            (__bridge CFDictionaryRef)@{(id)kSecImportExportPassphrase:pass},&items):errSecParam;
     if(status||!items||CFArrayGetCount(items)==0) { if(items) CFRelease(items); NSLog(@"[IRB] PKCS12 identity could not be loaded (%d).",(int)status); return NO; }
@@ -76,17 +242,32 @@ static BOOL tokenEqual(NSString *a,NSString *b) {
         sec_protocol_options_set_min_tls_protocol_version(options,tls_protocol_version_TLSv12);
         sec_protocol_options_set_local_identity(options,localIdentity);
     },^(nw_protocol_options_t tcp) { nw_tcp_options_set_no_delay(tcp,true); });
-    // This prototype listens on Wi-Fi. No UPnP/NAT traversal or public exposure setup.
-    nw_parameters_set_required_interface_type(params,nw_interface_type_wifi);
     NSString *portText=port.stringValue;
-    nw_parameters_set_local_endpoint(params,nw_endpoint_create_host("0.0.0.0",portText.UTF8String));
+    NSString *bindMode=@"Wi-Fi";
+    if(_loopbackOnly) {
+        // Explicit local-only TLS mode for co-located personal-agent-ios.
+        nw_parameters_set_required_interface_type(params,nw_interface_type_loopback);
+        nw_parameters_set_local_endpoint(params,nw_endpoint_create_host("127.0.0.1",portText.UTF8String));
+        bindMode=@"loopback-only TLS (127.0.0.1)";
+    } else if(_allowLoopback) {
+        // Explicit Wi-Fi + loopback TLS mode: prohibit cellular/wired/other; TLS + IRB_AUTH still mandatory.
+        nw_parameters_prohibit_interface_type(params,nw_interface_type_cellular);
+        nw_parameters_prohibit_interface_type(params,nw_interface_type_wired);
+        nw_parameters_prohibit_interface_type(params,nw_interface_type_other);
+        nw_parameters_set_local_endpoint(params,nw_endpoint_create_host("0.0.0.0",portText.UTF8String));
+        bindMode=@"Wi-Fi + loopback TLS (127.0.0.1)";
+    } else {
+        // Default policy: Wi-Fi only. No UPnP/NAT traversal or public exposure setup.
+        nw_parameters_set_required_interface_type(params,nw_interface_type_wifi);
+        nw_parameters_set_local_endpoint(params,nw_endpoint_create_host("0.0.0.0",portText.UTF8String));
+    }
     _listener=nw_listener_create(params);
     if(!_listener) return NO;
     nw_listener_set_queue(_listener,dispatch_get_main_queue());
     __weak IRBServer *weak=self;
     nw_listener_set_state_changed_handler(_listener,^(nw_listener_state_t state,nw_error_t error) {
         if(state==nw_listener_state_failed) { NSLog(@"[IRB] Listener failed: %d",nw_error_get_error_code(error)); exit(1); }
-        if(state==nw_listener_state_ready) NSLog(@"[IRB] TLS listener ready; paired clients connect automatically while unlocked.");
+        if(state==nw_listener_state_ready) NSLog(@"[IRB] TLS listener ready (%@ on port %@); paired clients require TLS pin + IRB_AUTH while unlocked.",bindMode,portText);
     });
     nw_listener_set_new_connection_handler(_listener,^(nw_connection_t c) { [weak acceptNetwork:c]; });
     if(![self startLocal]) return NO;
@@ -95,25 +276,44 @@ static BOOL tokenEqual(NSString *a,NSString *b) {
         (void)timer; uint64_t now=IRBNow();
         if(self->_connection&&((!self->_authenticated&&now-self->_connectedAt>10000000)||
            (self->_authenticated&&!self->_authorized&&now-self->_connectedAt>55000000)||
-           (self->_authorized&&now-self->_lastActivity>15000000)||
-           (self->_videoWindow.count&&now-irb_window_oldest(&self->_videoWindow)>5000000))) [self disconnect:@"connection timed out"];
+           (self->_authorized&&now-self->_lastActivity>15000000))) [self disconnect:@"connection timed out"];
     }];
     return YES;
 }
+- (BOOL)connectionInterfaceAllowed:(nw_connection_t)c {
+    nw_path_t path=nw_connection_copy_current_path(c);
+    if(!path) return !_allowLoopback;
+    if(nw_path_uses_interface_type(path,nw_interface_type_cellular)||
+       nw_path_uses_interface_type(path,nw_interface_type_wired)||
+       nw_path_uses_interface_type(path,nw_interface_type_other)) return NO;
+    if(_loopbackOnly) {
+        if(nw_path_uses_interface_type(path,nw_interface_type_loopback)) return YES;
+        nw_endpoint_t ep=nw_connection_copy_endpoint(c);
+        const char *host=ep?nw_endpoint_get_hostname(ep):NULL;
+        return host&&(strcmp(host,"127.0.0.1")==0||strcmp(host,"::1")==0);
+    }
+    return YES;
+}
 - (BOOL)startLocal {
+    NSString *stateDir=IRBStateDirectory();
+    NSString *socketPath=IRBSocketPath();
     struct stat st;
-    if(lstat(IRB_DIRECTORY.fileSystemRepresentation,&st)||!S_ISDIR(st.st_mode)||st.st_uid!=getuid()||(st.st_mode&0077)) {
-        NSLog(@"[IRB] Private state directory must be owned by mobile with mode 0700."); return NO;
+    if(lstat(stateDir.fileSystemRepresentation,&st)||!S_ISDIR(st.st_mode)||st.st_uid!=getuid()||(st.st_mode&0077)) {
+        NSLog(@"[IRB] Private state directory %@ must be owned by mobile with mode 0700.",stateDir); return NO;
     }
     _localSocket=socket(AF_UNIX,SOCK_STREAM,0);
     if(_localSocket<0) return NO;
-    unlink(IRB_SOCKET.fileSystemRepresentation);
+    unlink(socketPath.fileSystemRepresentation);
     struct sockaddr_un addr={0}; addr.sun_family=AF_UNIX;
-    strlcpy(addr.sun_path,IRB_SOCKET.fileSystemRepresentation,sizeof(addr.sun_path));
+    if(strlen(socketPath.fileSystemRepresentation)>=sizeof(addr.sun_path)) {
+        NSLog(@"[IRB] Socket path exceeds UNIX sun_path limit: %@",socketPath);
+        close(_localSocket); _localSocket=-1; return NO;
+    }
+    strlcpy(addr.sun_path,socketPath.fileSystemRepresentation,sizeof(addr.sun_path));
     mode_t previous=umask(0077);
     int result=bind(_localSocket,(struct sockaddr *)&addr,sizeof(addr)); umask(previous);
     if(result||listen(_localSocket,2)) return NO;
-    chmod(IRB_SOCKET.fileSystemRepresentation,0600);
+    chmod(socketPath.fileSystemRepresentation,0600);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
         while(YES) {
             int fd=accept(self->_localSocket,NULL,NULL); if(fd<0) continue;
@@ -132,25 +332,26 @@ static BOOL tokenEqual(NSString *a,NSString *b) {
 - (void)acceptNetwork:(nw_connection_t)c {
     if(_connection||IRBNow()<_cooldown||!_bridge) { nw_connection_cancel(c); return; }
     _connection=c; ++_generation; _rx=0; _tx=0; _pendingBytes=0;
-    _authenticated=NO; _authorized=NO; irb_window_init(&_videoWindow,1);
+    _authenticated=NO; _authorized=NO;
     _received=[NSMutableData data]; _connectedAt=IRBNow(); _lastActivity=_connectedAt;
     _commands=0; _rateStart=_connectedAt;
-    _frameCycleMs=0; _adaptiveBitrate=8000000; _bitrateCeiling=8000000; _lastAdapt=_connectedAt;
     uint64_t generation=_generation; __weak IRBServer *weak=self;
     nw_connection_set_queue(c,dispatch_get_main_queue());
     nw_connection_set_state_changed_handler(c,^(nw_connection_state_t state,nw_error_t error) {
         (void)error; IRBServer *s=weak; if(!s||s->_generation!=generation) return;
-        if(state==nw_connection_state_ready) [s receive:generation];
-        else if(state==nw_connection_state_failed||state==nw_connection_state_cancelled) [s disconnect:@"TLS connection ended"];
+        if(state==nw_connection_state_ready) {
+            if(![s connectionInterfaceAllowed:c]) { [s disconnect:@"disallowed network interface"]; return; }
+            [s receive:generation];
+        } else if(state==nw_connection_state_failed||state==nw_connection_state_cancelled) [s disconnect:@"TLS connection ended"];
     }); nw_connection_start(c);
 }
 - (void)disconnect:(NSString *)reason {
-    [_nativeHID stop]; _nativeHID=nil;
     if(!_connection) return;
+    // Tag all local session messages. Late JPEG replies cannot cross into a new session.
+    if(_authenticated) [_bridge send:IRB_STOP flags:0 pts:_generation data:nil];
     nw_connection_t c=_connection; _connection=nil; ++_generation;
-    _authenticated=NO; _authorized=NO; irb_window_init(&_videoWindow,1); _received=nil; _pendingBytes=0;
+    _authenticated=NO; _authorized=NO; _received=nil; _pendingBytes=0;
     _cooldown=MAX(_cooldown,IRBNow()+2000000);
-    [_bridge send:IRB_STOP flags:0 pts:0 data:IRBJSON(@{@"reason":reason})];
     nw_connection_cancel(c); NSLog(@"[IRB] %@",reason);
 }
 - (void)send:(uint8_t)type flags:(uint8_t)flags pts:(uint64_t)pts data:(NSData *)data {
@@ -182,7 +383,7 @@ static BOOL tokenEqual(NSString *a,NSString *b) {
     while(_received.length>=IRB_HEADER_SIZE&&_connection) {
         irb_header h;
         if(!irb_unpack(_received.bytes,_received.length,&h)||
-           (!_authenticated&&h.type!=IRB_AUTH)||(_authenticated&&h.type!=IRB_CONTROL&&h.type!=IRB_PING&&h.type!=IRB_CREDIT)) {
+           (!_authenticated&&h.type!=IRB_AUTH)||(_authenticated&&h.type!=IRB_CONTROL&&h.type!=IRB_PING)) {
             [self disconnect:@"invalid client frame"]; return;
         }
         if(_received.length<IRB_HEADER_SIZE+h.length) return;
@@ -197,111 +398,61 @@ static BOOL tokenEqual(NSString *a,NSString *b) {
             if(!tokenEqual(auth[@"token"],_config[@"token"])) { _cooldown=now+3000000; [self disconnect:@"authentication failed"]; return; }
             _authenticated=YES;
             [self send:IRB_RESPONSE flags:0 pts:0 data:IRBJSON(@{@"event":@"authenticated"})];
-            BOOL control=[auth[@"control"] isKindOfClass:NSNumber.class]&&[auth[@"control"] boolValue];
-            int fps=([auth[@"fps"] isKindOfClass:NSNumber.class]&&[auth[@"fps"] intValue]==60)?60:30;
-            unsigned requested=[IRBNumber(auth[@"video_window"]) unsignedIntValue];
-            unsigned window=requested>=1&&requested<=IRB_MAX_VIDEO_WINDOW?requested:1;
-            irb_window_init(&_videoWindow,window);
-            [_bridge send:IRB_START flags:0 pts:0 data:IRBJSON(@{@"control":@(control),@"fps":@(fps),@"video_window":@(window),@"session":@(_generation)})];
+            BOOL control=[auth[@"control"] isEqual:@YES];
+            [_bridge send:IRB_START flags:0 pts:_generation data:IRBJSON(@{@"control":IRBBool(control)})];
         } else if(h.type==IRB_PING) [self send:IRB_PONG flags:0 pts:h.pts_us data:data];
-        else if(h.type==IRB_CREDIT) {
-            if(!_authorized||h.length||!irb_window_ack(&_videoWindow,h.pts_us)) { [self disconnect:@"invalid frame acknowledgement"]; return; }
-            [_bridge send:IRB_CREDIT flags:0 pts:h.pts_us data:nil];
-            double cycle=(now-h.pts_us)/1000.0;
-            _frameCycleMs=_frameCycleMs?_frameCycleMs*.9+cycle*.1:cycle;
-            if(now-_lastAdapt>3000000) {
-                int desired=_adaptiveBitrate;
-                if(_frameCycleMs>80) desired=MAX(500000,(int)(_adaptiveBitrate*.8));
-                else if(_frameCycleMs<35) desired=MIN(_bitrateCeiling,(int)(_adaptiveBitrate*1.08));
-                if(desired!=_adaptiveBitrate) {
-                    _adaptiveBitrate=desired;
-                    [_bridge send:IRB_CONTROL flags:0 pts:0 data:IRBJSON(@{@"id":@0,@"op":@"configure",@"bitrate":@(desired)})];
-                }
-                _lastAdapt=now;
-            }
-        } else {
+        else {
             NSDictionary *r=IRBDictionary(data);
-            NSNumber *ident=IRBNumber(r[@"id"]);
-            if(!_authorized||![r[@"op"] isKindOfClass:NSString.class]||!ident||ident.doubleValue!=ident.intValue||ident.intValue<=0) { [self disconnect:@"invalid or unapproved command"]; return; }
-            if(!IRBValidateRequest(r,NO)) {
-                [self send:IRB_RESPONSE flags:0 pts:0 data:IRBJSON(@{@"id":ident,@"ok":@NO,@"error":@"invalid operation arguments"})]; continue;
+            if(!_authorized||!IRBFiniteNumber(r[@"id"],1,2147483647,YES)) {
+                [self disconnect:@"invalid or unapproved command"]; return;
+            }
+            if(!IRBValidateMobileUseRequest(r)) {
+                [self send:IRB_RESPONSE flags:0 pts:0 data:IRBJSON(IRBReply(r,nil,@"unsupported operation or invalid arguments"))];
+                continue;
             }
             if([r[@"op"] isEqual:@"disconnect"]) { [self disconnect:@"remote disconnected"]; return; }
-            if([r[@"op"] isEqual:@"configure"]&&IRBNumber(r[@"bitrate"])) {
-                int rate=[r[@"bitrate"] intValue];
-                if(rate>=500000&&rate<=20000000) { _bitrateCeiling=rate; _adaptiveBitrate=rate; _lastAdapt=now; }
-            }
-            [_bridge send:IRB_CONTROL flags:0 pts:0 data:data];
+            [_bridge send:IRB_CONTROL flags:0 pts:_generation data:data];
         }
     }
 }
 - (void)fromBridge:(irb_header)h data:(NSData *)data {
-    if(h.type==IRB_HID) {
-        // Only SpringBoard can forward these after checking control and lock
-        // state. Bind the local request to this TLS connection's generation.
-        if(!_authenticated||!_authorized||h.pts_us!=_generation) return;
-        NSDictionary *r=IRBDictionary(data); NSString *op=r[@"op"];
-        if(!IRBValidateRequest(r,NO)) return;
-        BOOL ok=NO; NSDictionary *result=nil; NSString *operationError=nil;
-        if([op isEqual:@"keyboard_mode"]) {
-            if([r[@"enabled"] boolValue]) {
-                if(!_nativeHID) _nativeHID=[IRBNativeHID new];
-                ok=[_nativeHID start];
-            } else { [_nativeHID stop]; ok=YES; }
-            NSMutableDictionary *mode=[[_nativeHID diagnostics] mutableCopy]?:[NSMutableDictionary new];
-            mode[@"keyboard_enabled"]=IRBBool(ok&&_nativeHID.active); result=mode;
-        } else if([op isEqual:@"key_event"]) {
-            ok=[_nativeHID key:[r[@"usage"] unsignedShortValue] down:[r[@"down"] boolValue]];
-        } else if([op isEqual:@"mouse_event"]) {
-            operationError=@"Update the Windows viewer: native iOS mouse input now uses relative motion";
-        } else if([op isEqual:@"mouse_delta"]) {
-            ok=[_nativeHID mouseDX:[r[@"dx"] shortValue] dy:[r[@"dy"] shortValue] buttons:[r[@"buttons"] unsignedCharValue] wheel:[r[@"wheel"] charValue]];
-        } else return;
-        if(!result) result=@{@"state":@"submitted",@"delivery_verified":@NO,@"hid":[_nativeHID diagnostics]?:@{}};
-        NSString *error=ok?nil:(operationError?:_nativeHID.error?:@"native HID mode is disabled");
-        [_bridge send:IRB_HID flags:0 pts:h.pts_us data:IRBJSON(IRBReply(r,result,error))];
-        return;
-    }
+    if(!_authenticated||h.pts_us!=_generation) return;
     if(h.type==IRB_STOP) {
-        // A late acknowledgement cannot extend the reconnect delay. Custom
-        // approval/rejection cooldowns are unnecessary for paired auto-start.
-        if(!_connection) return;
         NSDictionary *stop=IRBDictionary(data); NSString *reason=[stop[@"reason"] isKindOfClass:NSString.class]?stop[@"reason"]:@"session stopped on iPhone";
         [self disconnect:reason]; return;
     }
-    if(!_authenticated) return;
     if(h.type==IRB_RESPONSE) {
-        NSDictionary *r=IRBDictionary(data);
-        if(IRBNumber(r[@"id"])&&[r[@"id"] intValue]==0) return; // internal adaptive bitrate response
-        if([r[@"event"] isEqual:@"authorized"]) _authorized=YES;
-        if([r[@"result"] isKindOfClass:NSDictionary.class]&&r[@"result"][@"encoded_frames"]) {
-            NSMutableDictionary *stats=[r[@"result"] mutableCopy];
-            stats[@"capture_to_client_ack_ms_ewma"]=@(_frameCycleMs);
-            stats[@"adaptive_bitrate"]=@(_adaptiveBitrate);
-            NSMutableDictionary *augmented=[r mutableCopy]; augmented[@"result"]=stats; data=IRBJSON(augmented);
+        if(!_authorized) {
+            if(h.flags) { [self disconnect:@"invalid authorization response"]; return; }
+            NSDictionary *r=IRBDictionary(data);
+            if([r[@"event"] isEqual:@"authorized"]) _authorized=YES;
         }
-        [self send:IRB_RESPONSE flags:0 pts:h.pts_us data:data];
-    } else if(h.type==IRB_VIDEO&&_authorized) {
-        if(!irb_window_push(&_videoWindow,h.pts_us,IRBNow())) { [self disconnect:@"bridge violated frame credit or timestamp order"]; return; }
-        [self send:IRB_VIDEO flags:h.flags pts:h.pts_us data:data];
+        [self send:IRB_RESPONSE flags:h.flags pts:0 data:data];
     }
 }
 @end
 int main(int argc,const char *argv[]) {
     @autoreleasepool {
-        if(argc==2&&strcmp(argv[1],"--hid-check")==0) {
-            // Local SSH diagnostic: register an idle HID device, inspect its
-            // kernel registry ID, then remove it. No pointer movement or keys.
-            IRBNativeHID *hid=[IRBNativeHID new]; BOOL ok=[hid start];
-            if(ok) [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.3]];
-            NSMutableDictionary *result=[[hid diagnostics] mutableCopy];
-            result[@"ok"]=IRBBool(ok); if(!ok) result[@"error"]=hid.error?:@"native HID failed";
-            NSData *json=IRBJSON(result); fwrite(json.bytes,1,json.length,stdout); fputc('\n',stdout);
-            [hid stop]; return ok?0:1;
-        }
         signal(SIGPIPE,SIG_IGN);
+        BOOL probeMode=NO,allowLoopback=NO,loopbackOnly=NO;
+        for(int i=1;i<argc;++i) {
+            if(strcmp(argv[i],"--probe")==0) probeMode=YES;
+            else if(strcmp(argv[i],"--bind-loopback")==0) allowLoopback=YES;
+            else if(strcmp(argv[i],"--loopback-only")==0) { allowLoopback=YES; loopbackOnly=YES; }
+            else if(strcmp(argv[i],"--help")==0||strcmp(argv[i],"-h")==0) {
+                printf("Usage: iosremotebridge-opencoded [--probe] [--bind-loopback] [--loopback-only]\n");
+                return 0;
+            } else {
+                fprintf(stderr,"Unknown option: %s\n",argv[i]);
+                return 64;
+            }
+        }
+        if(probeMode) return runProbe();
         IRBServer *server=[IRBServer new];
+        server.cliAllowLoopback=allowLoopback;
+        server.cliLoopbackOnly=loopbackOnly;
         if(![server start]) return 78;
         [NSRunLoop.mainRunLoop run];
     } return 0;
 }
+
