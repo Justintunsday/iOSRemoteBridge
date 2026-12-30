@@ -104,5 +104,14 @@ int main(void) { @autoreleasepool {
         require([reply[@"id"] isEqual:@42]);
         require(error.length?reply[@"error"]!=nil:reply[@"result"]!=nil);
     }
+    require(IRBIsJSONBoolean(@YES)&&IRBIsJSONBoolean(@NO));
+    require(!IRBIsJSONBoolean(@1)&&!IRBIsJSONBoolean(@0)&&!IRBIsJSONBoolean(@"true"));
+    NSDictionary *jbInfo=IRBResolveJBRootInfo();
+    require([jbInfo[@"compiled_scheme"] isKindOfClass:NSString.class]);
+    require([jbInfo[@"scheme"] isKindOfClass:NSString.class]);
+    require([IRBStateDirectory() hasSuffix:@"/iOSRemoteBridgeOpenCode"]);
+    require([IRBSocketPath() hasSuffix:@"/bridge.sock"]);
+    require([IRBKernelOSVersion() isKindOfClass:NSString.class]);
     puts("Foundation schema checks and real JSON boolean reply serialization passed");
 } return 0; }
+

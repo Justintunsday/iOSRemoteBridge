@@ -1,7 +1,7 @@
 # OpenCode mobile-use 後端
 
 使用 OpenCode 版套件和它的私人配對檔。預設連線埠是 `7444`。
-從原始碼工作樹或手機的 `/var/jb/usr/lib/iosremotebridge-opencode`，
+從原始碼工作樹或手機的 `$(jbroot /usr/lib/iosremotebridge-opencode)`（RootHide）／`/var/jb/usr/lib/iosremotebridge-opencode`（Rootless），
 用 Python 3.9 或更新版本產生專案設定：
 
 ```sh

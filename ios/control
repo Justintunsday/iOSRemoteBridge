@@ -6,4 +6,4 @@ Description: Paired iPhone screenshots and input for the OpenCode mobile-use ski
 Maintainer: Justintunsday
 Author: Justintunsday
 Section: Networking
-Depends: firmware (>= 16.1), ellekit
+Depends: firmware (>= 16.1), ellekit | mobilesubstrate

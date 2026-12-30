@@ -1,48 +1,76 @@
 name: build-ios
 on:
   push:
-    branches: [main, 'feature/**', 'codex/**']
-    paths: ['ios/**', 'shared/**', 'automation/**', 'skills/**', '.github/workflows/build-ios.yml']
+    branches: [main, 'feature/**', 'codex/**', 'port/**']
+    paths: ['ios/**', 'shared/**', 'automation/**', 'skills/**', 'tools/validation-tests.m', '.github/workflows/build-ios.yml']
   pull_request:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  rootless:
-    runs-on: macos-15
+  build:
+    name: ios-${{ matrix.scheme }}
+    runs-on: macos-26
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - scheme: roothide
+            expected_arch: iphoneos-arm64e
+            artifact_name: ios-opencode-mobile-use-roothide-deb
+          - scheme: rootless
+            expected_arch: iphoneos-arm64
+            artifact_name: ios-opencode-mobile-use-rootless-deb
     env:
       THEOS: ${{ github.workspace }}/.theos-toolchain
+      BUILD_SCHEME: ${{ matrix.scheme }}
+      EXPECTED_ARCH: ${{ matrix.expected_arch }}
     steps:
       - uses: actions/checkout@v4
-      - name: Install build dependencies
-        run: brew install ldid dpkg make
-      - name: Install pinned Theos
-        shell: bash
-        run: |
-          set -euo pipefail
-          git init "$THEOS"
-          git -C "$THEOS" remote add origin https://github.com/theos/theos.git
-          git -C "$THEOS" fetch --depth=1 origin 6e7b8c40e0f5f9f5b2377800dc1e42cd2560d24a
-          git -C "$THEOS" checkout --detach FETCH_HEAD
-          git -C "$THEOS" submodule update --init --recursive --depth=1
-      - name: Compile and package with Xcode iPhoneOS SDK
+      - name: Select Xcode 26.2 if installed
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p build-logs
+          if [ -d "/Applications/Xcode_26.2.app" ]; then
+            sudo xcode-select -s /Applications/Xcode_26.2.app/Contents/Developer
+          fi
+          xcode-select -p | tee build-logs/xcode-select.txt
           xcodebuild -version | tee build-logs/xcode.txt
-          export SYSROOT="$(xcrun --sdk iphoneos --show-sdk-path)"
           xcrun --sdk iphoneos --show-sdk-version | tee build-logs/sdk.txt
+      - name: Install build dependencies
+        run: brew install ldid dpkg make
+      - name: Install pinned roothide/theos
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init "$THEOS"
+          git -C "$THEOS" remote add origin https://github.com/roothide/theos.git
+          git -C "$THEOS" fetch --depth=1 origin 2ca47f3a9f40a39fc0f0d4c582adf6b4ddf21b0e
+          git -C "$THEOS" checkout --detach FETCH_HEAD
+          git -C "$THEOS" submodule update --init --recursive --depth=1 || git -C "$THEOS" submodule update --init --recursive
+      - name: Static check maintainer scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh -n ios/layout/DEBIAN/postinst
+          sh -n ios/layout/DEBIAN/prerm
+      - name: Compile and package with Xcode iPhoneOS SDK (${{ matrix.scheme }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build-logs
+          export SYSROOT="$(xcrun --sdk iphoneos --show-sdk-path)"
           chmod +x ios/layout/DEBIAN/postinst ios/layout/DEBIAN/prerm
-          gmake -C ios package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless 2>&1 | tee build-logs/ios-build.log
+          gmake -C ios package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME="$BUILD_SCHEME" 2>&1 | tee build-logs/ios-build.log
       - name: Test production command validator on the macOS host
         shell: bash
         run: |
           set -euo pipefail
           clang -fobjc-arc -Wall -Wextra -Werror -framework Foundation tools/validation-tests.m -o validation-tests
           ./validation-tests | tee build-logs/validation-tests.log
-      - name: Inspect actual package contents
+      - name: Inspect actual package contents (${{ matrix.scheme }})
         shell: bash
         run: |
           set -euo pipefail
@@ -50,18 +78,43 @@ jobs:
           test "${#packages[@]}" = 1
           package="${packages[0]}"
           test "$(dpkg-deb -f "$package" Package)" = io.github.justintunsday.iosremotebridge.opencode
+          test "$(dpkg-deb -f "$package" Architecture)" = "$EXPECTED_ARCH"
+          case "$package" in
+            *"_${EXPECTED_ARCH}.deb") ;;
+            *) echo "Unexpected package filename: $package" >&2; exit 1 ;;
+          esac
           dpkg-deb --info "$package" | tee build-logs/package-info.txt
           dpkg-deb --contents "$package" | tee build-logs/package-files.txt
           dpkg-deb --extract "$package" extracted-package
           python3 -S - <<'PY'
-          import json, pathlib, plistlib, subprocess, sys
-          base = pathlib.Path('extracted-package/var/jb').resolve()
+          import json, os, pathlib, plistlib, subprocess, sys
+          scheme = os.environ['BUILD_SCHEME']
+          extracted = pathlib.Path('extracted-package').resolve()
+          if scheme == 'roothide':
+              assert not (extracted / 'var/jb').exists(), 'RootHide package must not contain var/jb/'
+              contents = pathlib.Path('build-logs/package-files.txt').read_text()
+              assert 'var/jb' not in contents, 'RootHide package archive must not contain var/jb paths'
+              base = extracted
+              expected_program = '/usr/bin/iosremotebridge-opencoded'
+          else:
+              base = (extracted / 'var/jb').resolve()
+              assert base.is_dir(), 'Rootless package must stage under var/jb/'
+              expected_program = '/var/jb/usr/bin/iosremotebridge-opencoded'
+
           root = base / 'usr/lib/iosremotebridge-opencode'
           package = 'io.github.justintunsday.iosremotebridge.opencode'
-          job = plistlib.loads((base / f'Library/LaunchDaemons/{package}.plist').read_bytes())
+          plist_path = base / f'Library/LaunchDaemons/{package}.plist'
+          job = plistlib.loads(plist_path.read_bytes())
           assert job['Label'] == package
+          assert job['UserName'] == 'mobile'
+          assert job['GroupName'] == 'mobile'
+          assert job['Umask'] == 63
+          assert job['ProgramArguments'] == [expected_program], f"Unexpected ProgramArguments: {job['ProgramArguments']}"
+          assert job['StandardOutPath'] == '/var/mobile/Library/iOSRemoteBridgeOpenCode/daemon.log'
+          assert job['StandardErrorPath'] == '/var/mobile/Library/iOSRemoteBridgeOpenCode/daemon.log'
           assert (base / 'usr/bin/iosremotebridge-opencoded').is_file()
           assert (base / 'Library/MobileSubstrate/DynamicLibraries/IRBOpenCodeSpringBoard.plist').is_file()
+          assert (root / 'automation/paths.py').is_file()
           assert (root / 'skills/mobile-use/SKILL.md').read_text().startswith('---\nname: mobile-use\n')
           assert (root / 'skills/mobile-use/references/backend.md').is_file()
           for path in ('usr/bin/iosremotebridged', 'usr/lib/iosremotebridge', 'usr/share/doc/iosremotebridge',
@@ -79,10 +132,32 @@ jobs:
                              capture_output=True, text=True, timeout=10, check=True)
           assert len(json.loads(p.stdout.splitlines()[1])['result']['tools']) == 14
           PY
-          dylib=extracted-package/var/jb/Library/MobileSubstrate/DynamicLibraries/IRBOpenCodeSpringBoard.dylib
-          lipo -info extracted-package/var/jb/usr/bin/iosremotebridge-opencoded | tee build-logs/daemon-architectures.txt
+          if [ "$BUILD_SCHEME" = "roothide" ]; then
+            prefix="extracted-package"
+          else
+            prefix="extracted-package/var/jb"
+          fi
+          daemon="$prefix/usr/bin/iosremotebridge-opencoded"
+          dylib="$prefix/Library/MobileSubstrate/DynamicLibraries/IRBOpenCodeSpringBoard.dylib"
+          lipo -info "$daemon" | tee build-logs/daemon-architectures.txt
           lipo -info "$dylib" | tee build-logs/bridge-architectures.txt
+          if [ "$BUILD_SCHEME" = "roothide" ]; then
+            grep -q 'arm64e' build-logs/daemon-architectures.txt
+          else
+            grep -q 'arm64' build-logs/daemon-architectures.txt
+          fi
           grep -q 'arm64e' build-logs/bridge-architectures.txt
+          otool -l "$daemon" > build-logs/daemon-load-commands.txt
+          otool -l "$dylib" > build-logs/bridge-load-commands.txt
+          grep -Eq 'platform (2|IOS)\b' build-logs/daemon-load-commands.txt
+          grep -Eq 'platform (2|IOS)\b' build-logs/bridge-load-commands.txt
+          grep -q 'LC_CODE_SIGNATURE' build-logs/daemon-load-commands.txt
+          grep -q 'LC_CODE_SIGNATURE' build-logs/bridge-load-commands.txt
+          ldid -e "$daemon" | tee build-logs/daemon-entitlements.plist
+          grep -q 'platform-application' build-logs/daemon-entitlements.plist
+          grep -q 'com.apple.private.security.container-required' build-logs/daemon-entitlements.plist
+          codesign -dvv "$dylib" 2>&1 | tee build-logs/bridge-codesign.txt
+          otool -L "$daemon" | tee build-logs/daemon-linkage.txt
           otool -L "$dylib" | tee build-logs/bridge-linkage.txt
           strings -a "$dylib" > build-logs/bridge-strings.txt
           for class in Bridge Capture Input LocalPeer; do
@@ -92,14 +167,22 @@ jobs:
               exit 1
             fi
           done
+          cat > build-logs/BUILD_STATUS.txt <<EOF
+          BUILD_PASSED (UNVERIFIED ON DEVICE)
+          scheme=$BUILD_SCHEME
+          architecture=$EXPECTED_ARCH
+          package=$(basename "$package")
+          note=Offline CI compilation and package integrity checks passed; physical/vPhone iOS 26.6.2 runtime behavior is NOT verified by CI.
+          EOF
       - uses: actions/upload-artifact@v4
         if: success()
         with:
-          name: ios-opencode-mobile-use-rootless-deb
+          name: ${{ matrix.artifact_name }}
           path: ios/packages/*.deb
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: ios-build-logs
+          name: ios-build-logs-${{ matrix.scheme }}
           path: build-logs/
+

@@ -1,9 +1,24 @@
 #!/bin/sh
 set -eu
-state=/var/jb/var/mobile/Library/iOSRemoteBridgeOpenCode
+canonical_state=/var/mobile/Library/iOSRemoteBridgeOpenCode
+plist=/Library/LaunchDaemons/io.github.justintunsday.iosremotebridge.opencode.plist
+state="$canonical_state"
+if command -v rootfs >/dev/null 2>&1; then
+  state=$(rootfs "$canonical_state")
+  if command -v jbroot >/dev/null 2>&1; then
+    plist=$(jbroot "$plist" 2>/dev/null || printf '%s' "$plist")
+  fi
+elif [ -d /rootfs/var/mobile ]; then
+  state="/rootfs${canonical_state}"
+elif [ -d /var/jb ]; then
+  plist="/var/jb${plist}"
+fi
 if [ ! -d "$state" ]; then
   install -d -o mobile -g mobile -m 700 "$state"
 fi
-echo 'iOSRemoteBridge for OpenCode installed. Provision its pairing and bootstrap its LaunchDaemon.'
-echo 'Respring once to load the OpenCode SpringBoard bridge. See docs/OPENCODE_MOBILE_USE.md.'
+echo 'iOSRemoteBridge for OpenCode installed.'
+echo "State directory: $canonical_state"
+echo "Provision pairing files, then run: sudo launchctl bootstrap system $plist"
+echo 'Respring once to load IRBOpenCodeSpringBoard. See docs/OPENCODE_MOBILE_USE.md.'
 exit 0
+

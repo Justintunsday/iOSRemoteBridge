@@ -23,8 +23,11 @@ SpringBoard 程式庫和 Unix socket。它按需擷取原始直向 JPEG。主分
 
    ```sh
    sudo dpkg -i ./io.github.justintunsday.iosremotebridge.opencode_*.deb
-   state=/var/jb/var/mobile/Library/iOSRemoteBridgeOpenCode
+   state=/var/mobile/Library/iOSRemoteBridgeOpenCode
    sudo install -o mobile -g mobile -m 600 device-config.json server.p12 "$state/"
+   # RootHide (iOS 26 / iphoneos-arm64e):
+   sudo launchctl bootstrap system "$(jbroot /Library/LaunchDaemons/io.github.justintunsday.iosremotebridge.opencode.plist)"
+   # Dopamine Rootless (iOS 16.1.1 / iphoneos-arm64):
    sudo launchctl bootstrap system /var/jb/Library/LaunchDaemons/io.github.justintunsday.iosremotebridge.opencode.plist
    ```
 
@@ -49,10 +52,10 @@ opencode
 [OpenCode 技能文件](https://opencode.ai/docs/skills/) · [OpenCode MCP 文件](https://opencode.ai/docs/mcp-servers/)
 
 手機上的 OpenCode 也可使用同一套流程。Python 3.9+ 無需 pip 套件。
-從 `/var/jb/usr/lib/iosremotebridge-opencode` 執行
+從 `$(jbroot /usr/lib/iosremotebridge-opencode)`（RootHide）或 `/var/jb/usr/lib/iosremotebridge-opencode`（Rootless）執行
 `python3 -S -m automation.opencode`，以 `--project` 指向實際使用的 OpenCode
-專案目錄，`--config` 指向手機上私人存放的客戶端配對檔。路徑使用絕對值，
-手機端的配對地址仍使用目前有監聽的 Wi-Fi 地址。
+專案目錄，`--config` 指向手機上私人存放的客戶端配對檔。路徑使用絕對值；
+若需本機回環連線（`127.0.0.1`），請以 `--allow-loopback-tls` 產生配對或以 `--bind-loopback` 啟動守護程式，詳見 `docs/IOS26_ROOTHIDE_PORT.md`。
 
 ## 畫面觀測碼
 
@@ -85,8 +88,8 @@ MCP 將版本放在圖片後的 JSON 文字區塊 `{"observation":"..."}`。
 - 若 `touch_ready` 為 `false`，請先在已解鎖的螢幕觸碰一下，再讀取狀態。
   文字輸入需確認 `literal_text_ready` 和畫面上的焦點。
 - `opencode mcp list` 只驗證 MCP 初始化和工具目錄。可在
-  `/var/jb/var/mobile/Library/iOSRemoteBridgeOpenCode` 查看
-  `daemon.log` 和 `bridge-status.json`。OpenCode 服務是一個端點一個會話。
+  `/var/mobile/Library/iOSRemoteBridgeOpenCode` 查看
+  `daemon.log` 和 `bridge-status.json`（舊版 Rootless 升級未遷移時仍自動相容讀取舊路徑）。OpenCode 服務是一個端點一個會話。
 - 在手機執行 `sudo launchctl bootout system/io.github.justintunsday.iosremotebridge.opencode`
   可只停止 OpenCode 服務。移除其套件用
   `sudo dpkg -r io.github.justintunsday.iosremotebridge.opencode`。

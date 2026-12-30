@@ -2,6 +2,7 @@
 /* Runs in the entitled daemon, not inside SpringBoard. */
 @interface IRBNativeHID : NSObject
 @property(nonatomic,readonly) BOOL active;
+@property(nonatomic,readonly) BOOL symbolsAvailable;
 @property(nonatomic,readonly) NSString *error;
 - (BOOL)start;
 - (BOOL)key:(uint16_t)usage down:(BOOL)down;

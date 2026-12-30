@@ -76,21 +76,141 @@ static NSData *encodeJPEG(CVPixelBufferRef buffer,IRBFrameProfile *profile) {
     IRBFrameProfile _snapshotProfile,_guardProfile;
     dispatch_source_t _gesture;
 }
-- (void)status:(NSString *)state extra:(NSDictionary *)extra {
-    NSMutableDictionary *result=[@{@"state":state,@"updated":@([NSDate.date timeIntervalSince1970]),
-        @"scene_count":@(UIApplication.sharedApplication.connectedScenes.count),@"locked":@([self locked])} mutableCopy];
-    if(extra) [result addEntriesFromDictionary:extra];
-    NSString *path=IRB_DIRECTORY @"/bridge-status.json";
-    [IRBJSON(result) writeToFile:path atomically:YES];
-    [NSFileManager.defaultManager setAttributes:@{NSFilePosixPermissions:@0600} ofItemAtPath:path error:NULL];
+- (id)lockScreenManager {
+    @try {
+        Class cls=NSClassFromString(@"SBLockScreenManager");
+        if(!cls) return nil;
+        SEL existing=NSSelectorFromString(@"sharedInstanceIfExists");
+        if([cls respondsToSelector:existing]) {
+            return ((id(*)(id,SEL))objc_msgSend)(cls,existing);
+        }
+        SEL shared=NSSelectorFromString(@"sharedInstance");
+        if([cls respondsToSelector:shared]) {
+            return ((id(*)(id,SEL))objc_msgSend)(cls,shared);
+        }
+    } @catch (NSException *exception) {
+        (void)exception;
+    }
+    return nil;
+}
+- (BOOL)lockDetectionSupported {
+    @try {
+        Class cls=NSClassFromString(@"SBLockScreenManager");
+        if(!cls) return NO;
+        BOOL hasShared=[cls respondsToSelector:NSSelectorFromString(@"sharedInstanceIfExists")]||
+                       [cls respondsToSelector:NSSelectorFromString(@"sharedInstance")];
+        if(!hasShared) return NO;
+        SEL isUILocked=NSSelectorFromString(@"isUILocked");
+        return [cls instancesRespondToSelector:isUILocked];
+    } @catch (NSException *exception) {
+        (void)exception;
+        return NO;
+    }
 }
 - (BOOL)locked {
-    Class cls=NSClassFromString(@"SBLockScreenManager");
-    SEL shared=NSSelectorFromString(@"sharedInstance"), locked=NSSelectorFromString(@"isUILocked");
-    if(![cls respondsToSelector:shared]) return YES;
-    id manager=((id(*)(id,SEL))objc_msgSend)(cls,shared);
-    if(![manager respondsToSelector:locked]) return YES;
-    return ((BOOL(*)(id,SEL))objc_msgSend)(manager,locked);
+    @try {
+        id manager=[self lockScreenManager];
+        SEL locked=NSSelectorFromString(@"isUILocked");
+        if(!manager||![manager respondsToSelector:locked]) return YES;
+        return ((BOOL(*)(id,SEL))objc_msgSend)(manager,locked);
+    } @catch (NSException *exception) {
+        (void)exception;
+        return YES;
+    }
+}
+- (BOOL)frontmostDetectionSupported {
+    @try {
+        UIApplication *springboard=UIApplication.sharedApplication;
+        return springboard!=nil&&[springboard respondsToSelector:NSSelectorFromString(@"_accessibilityFrontMostApplication")];
+    } @catch (NSException *exception) {
+        (void)exception;
+        return NO;
+    }
+}
+- (BOOL)hasLSAppLauncher {
+    @try {
+        Class cls=NSClassFromString(@"LSApplicationWorkspace");
+        SEL shared=NSSelectorFromString(@"defaultWorkspace");
+        SEL open=NSSelectorFromString(@"openApplicationWithBundleIdentifier:configuration:completionHandler:");
+        if(!cls||![cls respondsToSelector:shared]) return NO;
+        id workspace=((id(*)(id,SEL))objc_msgSend)(cls,shared);
+        return workspace!=nil&&[workspace respondsToSelector:open];
+    } @catch (NSException *exception) {
+        (void)exception;
+        return NO;
+    }
+}
+- (BOOL)hasFBSAppLauncher {
+    @try {
+        Class cls=NSClassFromString(@"FBSSystemService");
+        SEL shared=NSSelectorFromString(@"sharedService");
+        SEL open=NSSelectorFromString(@"openApplication:options:withResult:");
+        if(!cls||![cls respondsToSelector:shared]) return NO;
+        id service=((id(*)(id,SEL))objc_msgSend)(cls,shared);
+        return service!=nil&&[service respondsToSelector:open];
+    } @catch (NSException *exception) {
+        (void)exception;
+        return NO;
+    }
+}
+- (BOOL)launchAppSupported {
+    return [self frontmostDetectionSupported]&&([self hasLSAppLauncher]||[self hasFBSAppLauncher]);
+}
+- (NSDictionary *)springboardDiagnostics {
+    Class lockCls=NSClassFromString(@"SBLockScreenManager");
+    BOOL hasSharedIfExists=lockCls&&[lockCls respondsToSelector:NSSelectorFromString(@"sharedInstanceIfExists")];
+    BOOL hasShared=lockCls&&[lockCls respondsToSelector:NSSelectorFromString(@"sharedInstance")];
+    BOOL hasUILocked=lockCls&&[lockCls instancesRespondToSelector:NSSelectorFromString(@"isUILocked")];
+    BOOL hasLockVisible=lockCls&&[lockCls instancesRespondToSelector:NSSelectorFromString(@"isLockScreenVisible")];
+    return @{
+        @"lock_screen_manager_class":IRBBool(lockCls!=Nil),
+        @"lock_shared_if_exists":IRBBool(hasSharedIfExists),
+        @"lock_shared_instance":IRBBool(hasShared),
+        @"lock_is_ui_locked_selector":IRBBool(hasUILocked),
+        @"lock_is_visible_selector":IRBBool(hasLockVisible),
+        @"frontmost_selector":IRBBool([self frontmostDetectionSupported]),
+        @"ls_application_workspace_launcher":IRBBool([self hasLSAppLauncher]),
+        @"fbs_system_service_launcher":IRBBool([self hasFBSAppLauncher])
+    };
+}
+- (NSDictionary *)capabilities {
+    BOOL captureReady=_capture?_capture.ready:[[IRBCapture probeCapabilities][@"render_display_symbol"] isEqual:@YES];
+    return @{
+        @"observation_supported":IRBBool(captureReady),
+        @"snapshot_revalidation":IRBBool(captureReady),
+        @"binary_snapshot":IRBBool(captureReady),
+        @"observation_wait_supported":IRBBool(captureReady),
+        @"input_supported":IRBBool(_input.touchSymbolsAvailable),
+        @"direct_text_supported":IRBBool(_input.literalTextReady),
+        @"launch_app_supported":IRBBool([self launchAppSupported]),
+        @"lock_detection_supported":IRBBool([self lockDetectionSupported]),
+        @"frontmost_detection_supported":IRBBool([self frontmostDetectionSupported])
+    };
+}
+- (void)status:(NSString *)state extra:(NSDictionary *)extra {
+    NSMutableDictionary *result=[@{
+        @"state":state,
+        @"updated":@([NSDate.date timeIntervalSince1970]),
+        @"pid":@(getpid()),
+        @"uid":@(getuid()),
+        @"ios":UIDevice.currentDevice.systemVersion?:@"",
+        @"ios_build":IRBKernelOSVersion(),
+        @"scene_count":@(UIApplication.sharedApplication.connectedScenes.count),
+        @"daemon_connected":IRBBool(_peer!=nil),
+        @"locked":IRBBool([self locked]),
+        @"capabilities":[self capabilities],
+        @"capture_diagnostics":_capture?_capture.diagnostics:[IRBCapture probeCapabilities],
+        @"input_diagnostics":_input?_input.diagnostics:@{},
+        @"springboard_diagnostics":[self springboardDiagnostics],
+        @"bootstrap":IRBResolveJBRootInfo(),
+        @"state_dir":IRBStateDirectory()
+    } mutableCopy];
+    NSString *frontmost=[self frontmostBundleID];
+    if(frontmost) result[@"frontmostBundleID"]=frontmost;
+    if(extra) [result addEntriesFromDictionary:extra];
+    NSString *path=IRBStatePath(@"bridge-status.json");
+    [IRBJSON(result) writeToFile:path atomically:YES];
+    [NSFileManager.defaultManager setAttributes:@{NSFilePosixPermissions:@0600} ofItemAtPath:path error:NULL];
 }
 - (void)start {
     _input=[IRBInput new];
@@ -103,18 +223,27 @@ static NSData *encodeJPEG(CVPixelBufferRef buffer,IRBFrameProfile *profile) {
 }
 - (void)connect {
     if(_peer||_connecting) return; _connecting=YES;
+    NSString *socketPath=IRBSocketPath();
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
         int fd=socket(AF_UNIX,SOCK_STREAM,0); struct sockaddr_un addr={0};
-        addr.sun_family=AF_UNIX; strlcpy(addr.sun_path,IRB_SOCKET.fileSystemRepresentation,sizeof(addr.sun_path));
-        BOOL ok=fd>=0&&connect(fd,(struct sockaddr *)&addr,sizeof(addr))==0;
+        addr.sun_family=AF_UNIX;
+        BOOL pathFits=strlen(socketPath.fileSystemRepresentation)<sizeof(addr.sun_path);
+        if(pathFits) strlcpy(addr.sun_path,socketPath.fileSystemRepresentation,sizeof(addr.sun_path));
+        BOOL ok=fd>=0&&pathFits&&connect(fd,(struct sockaddr *)&addr,sizeof(addr))==0;
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_connecting=NO;
             if(!ok) { if(fd>=0) close(fd); return; }
             self->_peer=[[IRBLocalPeer alloc] initWithSocket:fd];
             __weak IRBOpenCodeBridge *weak=self;
             self->_peer.received=^(irb_header h,NSData *data) { [weak received:h data:data]; };
-            self->_peer.disconnected=^{ IRBOpenCodeBridge *s=weak; if(!s) return; [s stopSession:@"daemon disconnected"]; s->_peer=nil; };
+            self->_peer.disconnected=^{
+                IRBOpenCodeBridge *s=weak; if(!s) return;
+                [s stopSession:@"daemon disconnected"];
+                s->_peer=nil;
+                [s status:@"daemon_disconnected" extra:nil];
+            };
             [self->_peer start];
+            [self status:@"daemon_connected" extra:nil];
         });
     });
 }
@@ -137,6 +266,7 @@ static NSData *encodeJPEG(CVPixelBufferRef buffer,IRBFrameProfile *profile) {
     [_peer send:IRB_STOP flags:0 pts:session data:IRBJSON(@{@"reason":reason})];
 }
 - (NSString *)sessionError {
+    if(![self lockDetectionSupported]) return @"lock state detection unavailable; refusing session fail-closed";
     if([self locked]) return @"unlock the iPhone before using OpenCode";
     if(IRBNow()>=_deadline) return @"OpenCode session expired";
     if(NSProcessInfo.processInfo.thermalState==NSProcessInfoThermalStateCritical)
@@ -151,25 +281,60 @@ static NSData *encodeJPEG(CVPixelBufferRef buffer,IRBFrameProfile *profile) {
     return NO;
 }
 - (NSString *)frontmostBundleID {
-    UIApplication *springboard=UIApplication.sharedApplication;
-    SEL frontmost=NSSelectorFromString(@"_accessibilityFrontMostApplication");
-    if(![springboard respondsToSelector:frontmost]) return nil;
-    id application=((id(*)(id,SEL))objc_msgSend)(springboard,frontmost);
-    if(!application) return @"com.apple.springboard";
-    SEL bundle=@selector(bundleIdentifier);
-    id identifier=[application respondsToSelector:bundle]?((id(*)(id,SEL))objc_msgSend)(application,bundle):nil;
-    return [identifier isKindOfClass:NSString.class]?identifier:nil;
+    @try {
+        UIApplication *springboard=UIApplication.sharedApplication;
+        SEL frontmost=NSSelectorFromString(@"_accessibilityFrontMostApplication");
+        if(!springboard||![springboard respondsToSelector:frontmost]) return nil;
+        id application=((id(*)(id,SEL))objc_msgSend)(springboard,frontmost);
+        if(!application) return @"com.apple.springboard";
+        SEL bundle=@selector(bundleIdentifier);
+        id identifier=[application respondsToSelector:bundle]?((id(*)(id,SEL))objc_msgSend)(application,bundle):nil;
+        return [identifier isKindOfClass:NSString.class]?identifier:nil;
+    } @catch (NSException *exception) {
+        (void)exception;
+        return nil;
+    }
 }
 - (NSDictionary *)info {
-    struct utsname u; uname(&u);
+    struct utsname u; memset(&u,0,sizeof(u)); uname(&u);
     BOOL locked=[self locked];
-    return @{@"model":[NSString stringWithUTF8String:u.machine],@"ios":UIDevice.currentDevice.systemVersion,
-        @"width":@(_capture.width),@"height":@(_capture.height),@"orientation":@"natural_portrait",
-        @"service":IRB_SERVICE,@"observation_supported":@YES,@"snapshot_revalidation":@YES,@"binary_snapshot":@YES,
-        @"observation_wait_supported":@YES,
-        @"locked":IRBBool(locked),@"control":IRBBool(_control),
-        @"input_allowed":IRBBool(_control&&!locked),@"input_status":_input.status,
-        @"input_diagnostics":_input.diagnostics};
+    BOOL captureReady=_capture!=nil&&_capture.ready;
+    BOOL inputSupported=_input.touchSymbolsAvailable;
+    BOOL directTextSupported=_input.literalTextReady;
+    BOOL launchSupported=[self launchAppSupported];
+    NSMutableDictionary *result=[@{
+        @"model":[NSString stringWithUTF8String:u.machine],
+        @"ios":UIDevice.currentDevice.systemVersion?:@"",
+        @"ios_build":IRBKernelOSVersion(),
+        @"width":@(_capture.width),
+        @"height":@(_capture.height),
+        @"orientation":@"natural_portrait",
+        @"rotation":@0,
+        @"service":IRB_SERVICE,
+        @"observation_supported":IRBBool(captureReady),
+        @"snapshot_revalidation":IRBBool(captureReady),
+        @"binary_snapshot":IRBBool(captureReady),
+        @"observation_wait_supported":IRBBool(captureReady),
+        @"input_supported":IRBBool(inputSupported),
+        @"direct_text_supported":IRBBool(directTextSupported),
+        @"launch_app_supported":IRBBool(launchSupported),
+        @"lock_detection_supported":IRBBool([self lockDetectionSupported]),
+        @"frontmost_detection_supported":IRBBool([self frontmostDetectionSupported]),
+        @"locked":IRBBool(locked),
+        @"control":IRBBool(_control),
+        @"input_allowed":IRBBool(_control&&!locked&&inputSupported),
+        @"input_status":_input.status,
+        @"input_diagnostics":_input.diagnostics,
+        @"capture_diagnostics":_capture?_capture.diagnostics:[IRBCapture probeCapabilities],
+        @"springboard_diagnostics":[self springboardDiagnostics]
+    } mutableCopy];
+    if(_capture&&!captureReady&&_capture.error) result[@"capture_error"]=_capture.error;
+    NSString *frontmost=[self frontmostBundleID];
+    if(frontmost) {
+        result[@"frontmostBundleID"]=frontmost;
+        result[@"frontmost_bundle_id"]=frontmost;
+    }
+    return result;
 }
 - (void)received:(irb_header)h data:(NSData *)data {
     if(h.type==IRB_START) {
@@ -177,16 +342,16 @@ static NSData *encodeJPEG(CVPixelBufferRef buffer,IRBFrameProfile *profile) {
         _session=h.pts_us;
         _deadline=IRBNow()+900000000ULL;
         NSString *error=[self sessionError];
-        if(!error) {
-            _capture=[IRBCapture new];
-            if(![_capture prepareWithScale:1]) error=_capture.error?:@"capture setup failed";
-        }
         if(error) {
             [self send:@{@"event":@"error",@"error":error}];
             _capture=nil;
             _session=0;
             return;
         }
+        _capture=[IRBCapture new];
+        // Degrade gracefully if capture symbols/bounds are unavailable on a newer iOS:
+        // keep session authorized so info reports observation_supported=false honestly.
+        [_capture prepareWithScale:1];
         _control=[IRBDictionary(data)[@"control"] isEqual:@YES];
         _snapshots=0; _snapshotReuses=0; _captureMs=0; _jpegMs=0;
         _snapshotProfile=(IRBFrameProfile){0}; _guardProfile=(IRBFrameProfile){0};
@@ -280,11 +445,9 @@ static NSData *encodeJPEG(CVPixelBufferRef buffer,IRBFrameProfile *profile) {
         [self reply:request result:@{@"state":@"opened",@"bundle_id":bundle,@"delivery_verified":@YES} error:nil];
         return;
     }
-    Class cls=NSClassFromString(@"LSApplicationWorkspace");
-    SEL shared=NSSelectorFromString(@"defaultWorkspace");
-    SEL open=NSSelectorFromString(@"openApplicationWithBundleIdentifier:configuration:completionHandler:");
-    id workspace=[cls respondsToSelector:shared]?((id(*)(id,SEL))objc_msgSend)(cls,shared):nil;
-    if(![workspace respondsToSelector:open]) { [self reply:request result:nil error:@"async app launcher unavailable"]; return; }
+    BOOL useLS=[self hasLSAppLauncher];
+    BOOL useFBS=!useLS&&[self hasFBSAppLauncher];
+    if(!useLS&&!useFBS) { [self reply:request result:nil error:@"async app launcher unavailable"]; return; }
     uint64_t session=_session,deadline=IRBNow()+3000000;
     _gesture=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,dispatch_get_main_queue());
     dispatch_source_set_timer(_gesture,dispatch_time(DISPATCH_TIME_NOW,60*NSEC_PER_MSEC),60*NSEC_PER_MSEC,2*NSEC_PER_MSEC);
@@ -297,7 +460,25 @@ static NSData *encodeJPEG(CVPixelBufferRef buffer,IRBFrameProfile *profile) {
                error:opened?nil:@"launch not confirmed; inspect the current screen before retrying"];
     });
     dispatch_resume(_gesture);
-    ((void(*)(id,SEL,id,id,id))objc_msgSend)(workspace,open,bundle,nil,nil);
+    @try {
+        if(useLS) {
+            Class cls=NSClassFromString(@"LSApplicationWorkspace");
+            SEL shared=NSSelectorFromString(@"defaultWorkspace");
+            SEL open=NSSelectorFromString(@"openApplicationWithBundleIdentifier:configuration:completionHandler:");
+            id workspace=((id(*)(id,SEL))objc_msgSend)(cls,shared);
+            ((void(*)(id,SEL,id,id,id))objc_msgSend)(workspace,open,bundle,nil,nil);
+        } else {
+            Class cls=NSClassFromString(@"FBSSystemService");
+            SEL shared=NSSelectorFromString(@"sharedService");
+            SEL open=NSSelectorFromString(@"openApplication:options:withResult:");
+            id service=((id(*)(id,SEL))objc_msgSend)(cls,shared);
+            ((void(*)(id,SEL,id,id,id))objc_msgSend)(service,open,bundle,nil,nil);
+        }
+    } @catch (NSException *exception) {
+        (void)exception;
+        if(_gesture) { dispatch_source_cancel(_gesture); _gesture=nil; }
+        [self reply:request result:nil error:@"async app launcher threw an exception"];
+    }
 }
 - (void)execute:(NSDictionary *)r {
     NSString *op=r[@"op"]; BOOL ok=NO;
@@ -419,7 +600,7 @@ static NSData *encodeJPEG(CVPixelBufferRef buffer,IRBFrameProfile *profile) {
             ++self->_snapshots;
             self->_publishedObservation=observation;
             NSMutableDictionary *result=[@{@"mime":@"image/jpeg",@"width":@(width),@"height":@(height),
-                 @"orientation":@"natural_portrait",@"observation":observation} mutableCopy];
+                 @"orientation":@"natural_portrait",@"rotation":@0,@"observation":observation} mutableCopy];
             if(encoded) result[@"base64"]=encoded;
             [self replySnapshot:r result:result jpeg:binary?jpeg:nil profile:timing];
         });
@@ -476,9 +657,18 @@ static NSData *encodeJPEG(CVPixelBufferRef buffer,IRBFrameProfile *profile) {
 @end
 __attribute__((constructor)) static void loadBridge(void) {
     @autoreleasepool {
-        if(![NSProcessInfo.processInfo.processName isEqual:@"SpringBoard"]) return;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,3*NSEC_PER_SEC),dispatch_get_main_queue(),^{
-            static IRBOpenCodeBridge *bridge; bridge=[IRBOpenCodeBridge new]; [bridge start];
-        });
+        @try {
+            if(![NSProcessInfo.processInfo.processName isEqual:@"SpringBoard"]) return;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,3*NSEC_PER_SEC),dispatch_get_main_queue(),^{
+                @try {
+                    static IRBOpenCodeBridge *bridge; bridge=[IRBOpenCodeBridge new]; [bridge start];
+                } @catch (NSException *exception) {
+                    NSLog(@"[IRB] OpenCode SpringBoard bridge suppressed startup exception: %@",exception);
+                }
+            });
+        } @catch (NSException *exception) {
+            NSLog(@"[IRB] OpenCode SpringBoard bridge suppressed constructor exception: %@",exception);
+        }
     }
 }
+

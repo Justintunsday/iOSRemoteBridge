@@ -39,13 +39,21 @@ typedef void (*Register)(Client,EventCallback,void *,void *);
     uint64_t _sender;
     uint64_t _touchReports,_keyReports,_textReports;
     BOOL _down[10],_keys[256]; CGPoint _positions[10];
+    BOOL _bksDigitizerInfoAvailable;
 }
 static void observed(void *target,void *ref,void *service,Event event) {
-    (void)ref; (void)service; [(__bridge IRBInput *)target observe:event];
+    (void)ref; (void)service;
+    if(!target||!event) return;
+    [(__bridge IRBInput *)target observe:event];
 }
 - (instancetype)init {
     if((self=[super init])) {
-        void *h=dlopen("/System/Library/Frameworks/IOKit.framework/IOKit",RTLD_NOW);
+        void *bks=dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices",RTLD_LAZY|RTLD_NOLOAD);
+        if(!bks) bks=dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices",RTLD_LAZY|RTLD_LOCAL);
+        _bksDigitizerInfoAvailable=bks&&dlsym(bks,"BKSHIDEventSetDigitizerInfo")!=NULL;
+
+        void *h=dlopen("/System/Library/Frameworks/IOKit.framework/IOKit",RTLD_LAZY|RTLD_NOLOAD);
+        if(!h) h=dlopen("/System/Library/Frameworks/IOKit.framework/IOKit",RTLD_NOW);
         if(!h) h=dlopen("/System/Library/PrivateFrameworks/IOKit.framework/IOKit",RTLD_NOW);
         if(!h) return self;
 #define RESOLVE(type,name) (type)dlsym(h,name)
@@ -72,20 +80,35 @@ static void observed(void *target,void *ref,void *service,Event event) {
     } return self;
 }
 - (void)observe:(Event)e {
+    if(!e||!_getType||!_getSender) return;
     if(!_sender&&_getType(e)==11) _sender=_getSender(e); // kIOHIDEventTypeDigitizer
 }
-- (BOOL)ready { return _client&&_dispatch&&_digitizer&&_finger&&_append&&_setInt&&_setSender&&_sender; }
+- (BOOL)touchSymbolsAvailable { return _client&&_dispatch&&_digitizer&&_finger&&_append&&_setInt&&_setSender; }
+- (BOOL)ready { return self.touchSymbolsAvailable&&_sender!=0; }
 - (BOOL)literalTextReady { return _client&&_dispatch&&_unicode; }
-- (NSString *)status { return self.ready?@"symbols resolved; delivery unverified":@"waiting for HID APIs and a physical touchscreen event"; }
+- (NSString *)status {
+    if(!self.touchSymbolsAvailable) return @"IOHID digitizer symbols unavailable";
+    return self.ready?@"symbols resolved; delivery unverified":@"waiting for a physical touchscreen event to observe sender ID";
+}
 - (NSDictionary *)diagnostics {
+    UIApplication *app=UIApplication.sharedApplication;
+    BOOL hasHome=app&&([app respondsToSelector:NSSelectorFromString(@"_simulateHomeButtonPress")]||
+                       [app respondsToSelector:NSSelectorFromString(@"_simulateHomeButtonPressWithCompletion:")]);
+    BOOL hasSwitcher=app&&[app respondsToSelector:NSSelectorFromString(@"_handleOpenAppSwitcherShortcut:")];
+    Class ccCls=NSClassFromString(@"SBControlCenterController");
+    BOOL hasControlCenter=ccCls!=Nil&&[ccCls respondsToSelector:NSSelectorFromString(@"sharedInstance")];
     return @{@"dispatch_client":IRBBool(_client!=NULL),@"monitor_client":IRBBool(_monitor!=NULL),
+        @"touch_symbols_available":IRBBool(self.touchSymbolsAvailable),
         @"touch_ready":IRBBool(self.ready),@"sender_observed":IRBBool(_sender!=0),
+        @"digitizer_symbol":IRBBool(_digitizer!=NULL),@"finger_symbol":IRBBool(_finger!=NULL),
+        @"keyboard_symbol":IRBBool(_keyboard!=NULL),@"unicode_symbol":IRBBool(_unicode!=NULL),
+        @"bks_digitizer_info_symbol":IRBBool(_bksDigitizerInfoAvailable),
         @"literal_text_ready":IRBBool(self.literalTextReady),@"literal_text_backend":@"IOHIDUnicode/UTF16LE",
         @"touch_reports_submitted":@(_touchReports),@"key_reports_submitted":@(_keyReports),
         @"text_reports_submitted":@(_textReports),
-        @"home_selector":IRBBool([UIApplication.sharedApplication respondsToSelector:NSSelectorFromString(@"_simulateHomeButtonPress")]||
-                          [UIApplication.sharedApplication respondsToSelector:NSSelectorFromString(@"_simulateHomeButtonPressWithCompletion:")]),
-        @"switcher_selector":IRBBool([UIApplication.sharedApplication respondsToSelector:NSSelectorFromString(@"_handleOpenAppSwitcherShortcut:")])};
+        @"home_selector":IRBBool(hasHome),
+        @"switcher_selector":IRBBool(hasSwitcher),
+        @"control_center_selector":IRBBool(hasControlCenter)};
 }
 - (BOOL)touch:(int)index phase:(int)phase x:(double)x y:(double)y {
     if(!self.ready||index<0||index>=10||phase<0||phase>2||!isfinite(x)||!isfinite(y)||x<0||x>1||y<0||y>1) return NO;
@@ -128,11 +151,17 @@ static void observed(void *target,void *ref,void *service,Event event) {
 }
 - (BOOL)button:(NSString *)button {
     if([button isEqual:@"home"]) {
-        id app=UIApplication.sharedApplication;
-        SEL home=NSSelectorFromString(@"_simulateHomeButtonPress");
-        if([app respondsToSelector:home]) { ((void(*)(id,SEL))objc_msgSend)(app,home); return YES; }
-        home=NSSelectorFromString(@"_simulateHomeButtonPressWithCompletion:");
-        if([app respondsToSelector:home]) { ((void(*)(id,SEL,id))objc_msgSend)(app,home,nil); return YES; }
+        @try {
+            id app=UIApplication.sharedApplication;
+            if(app) {
+                SEL home=NSSelectorFromString(@"_simulateHomeButtonPress");
+                if([app respondsToSelector:home]) { ((void(*)(id,SEL))objc_msgSend)(app,home); return YES; }
+                home=NSSelectorFromString(@"_simulateHomeButtonPressWithCompletion:");
+                if([app respondsToSelector:home]) { ((void(*)(id,SEL,id))objc_msgSend)(app,home,nil); return YES; }
+            }
+        } @catch (NSException *exception) {
+            (void)exception;
+        }
     }
     uint16_t usage=0;
     if([button isEqual:@"home"]) usage=0x40;
@@ -142,20 +171,29 @@ static void observed(void *target,void *ref,void *service,Event event) {
     return [self sendKey:usage page:12 down:YES]&&[self sendKey:usage page:12 down:NO];
 }
 - (BOOL)openAppSwitcher {
-    id app=UIApplication.sharedApplication;
-    SEL open=NSSelectorFromString(@"_handleOpenAppSwitcherShortcut:");
-    if(![app respondsToSelector:open]) return NO;
-    ((void(*)(id,SEL,id))objc_msgSend)(app,open,nil); return YES;
+    @try {
+        id app=UIApplication.sharedApplication;
+        SEL open=NSSelectorFromString(@"_handleOpenAppSwitcherShortcut:");
+        if(!app||![app respondsToSelector:open]) return NO;
+        ((void(*)(id,SEL,id))objc_msgSend)(app,open,nil); return YES;
+    } @catch (NSException *exception) {
+        (void)exception; return NO;
+    }
 }
 - (BOOL)openControlCenter {
-    Class cls=NSClassFromString(@"SBControlCenterController");
-    SEL shared=NSSelectorFromString(@"sharedInstance");
-    if(![cls respondsToSelector:shared]) return NO;
-    id controller=((id(*)(id,SEL))objc_msgSend)(cls,shared);
-    SEL present=NSSelectorFromString(@"presentAnimated:completion:");
-    if([controller respondsToSelector:present]) { ((void(*)(id,SEL,BOOL,id))objc_msgSend)(controller,present,YES,nil); return YES; }
-    present=NSSelectorFromString(@"presentAnimated:");
-    if([controller respondsToSelector:present]) { ((void(*)(id,SEL,BOOL))objc_msgSend)(controller,present,YES); return YES; }
+    @try {
+        Class cls=NSClassFromString(@"SBControlCenterController");
+        SEL shared=NSSelectorFromString(@"sharedInstance");
+        if(!cls||![cls respondsToSelector:shared]) return NO;
+        id controller=((id(*)(id,SEL))objc_msgSend)(cls,shared);
+        if(!controller) return NO;
+        SEL present=NSSelectorFromString(@"presentAnimated:completion:");
+        if([controller respondsToSelector:present]) { ((void(*)(id,SEL,BOOL,id))objc_msgSend)(controller,present,YES,nil); return YES; }
+        present=NSSelectorFromString(@"presentAnimated:");
+        if([controller respondsToSelector:present]) { ((void(*)(id,SEL,BOOL))objc_msgSend)(controller,present,YES); return YES; }
+    } @catch (NSException *exception) {
+        (void)exception;
+    }
     return NO;
 }
 - (void)releaseKeys {

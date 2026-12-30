@@ -220,4 +220,84 @@ class TLSTests(unittest.TestCase):
             client.close()
             with self.assertRaisesRegex(BridgeError, "connection closed"): pending.result(timeout=2)
 
+    def test_provision_loopback_tls_flags_are_opt_in(self):
+        default_dir = Path(self.temp.name) / "prov-default"
+        provision("192.168.1.50", default_dir)
+        default_cfg = json.loads((default_dir / "device-config.json").read_text())
+        self.assertNotIn("allow_loopback_tls", default_cfg)
+        self.assertNotIn("loopback_only", default_cfg)
+
+        loopback_dir = Path(self.temp.name) / "prov-loopback"
+        provision("127.0.0.1", loopback_dir, allow_loopback_tls=True)
+        loopback_cfg = json.loads((loopback_dir / "device-config.json").read_text())
+        self.assertIs(loopback_cfg["allow_loopback_tls"], True)
+        self.assertNotIn("loopback_only", loopback_cfg)
+
+        only_dir = Path(self.temp.name) / "prov-loopback-only"
+        provision("127.0.0.1", only_dir, loopback_only=True)
+        only_cfg = json.loads((only_dir / "device-config.json").read_text())
+        self.assertIs(only_cfg["allow_loopback_tls"], True)
+        self.assertIs(only_cfg["loopback_only"], True)
+
+    def test_vphone_verify_script_validates_binary_snapshot_and_guards(self):
+        from scripts.vphone_verify_ios26 import verify_live
+
+        class MockClient:
+            def __init__(self, config, *, control=False, mobile_use=False, timeout=15):
+                self.device = {
+                    "service": MOBILE_USE_SERVICE,
+                    "observation_supported": True,
+                    "snapshot_revalidation": True,
+                    "binary_snapshot": True,
+                    "observation_wait_supported": True,
+                    "input_supported": True,
+                    "direct_text_supported": True,
+                    "launch_app_supported": True,
+                    "lock_detection_supported": True,
+                    "frontmost_detection_supported": True,
+                    "frontmostBundleID": "com.apple.springboard",
+                    "ios": "26.6.2",
+                    "ios_build": "23G90",
+                    "orientation": "natural_portrait",
+                    "rotation": 0,
+                }
+                self.obs = "00000000000000ab"
+
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+
+            def request(self, op, **params):
+                if op == "get_device_info":
+                    return dict(self.device)
+                if op == "get_screen_frame":
+                    if params.get("known_observation") == self.obs:
+                        return {"unchanged": True, "observation": self.obs}
+                    return {
+                        "mime": "image/jpeg",
+                        "width": 1179,
+                        "height": 2556,
+                        "orientation": "natural_portrait",
+                        "rotation": 0,
+                        "observation": self.obs,
+                        "base64": "/9j/2Q==",
+                    }
+                if op == "insert_text":
+                    text = params["text"]
+                    if len(text.encode("utf-16-le")) // 2 > 1024:
+                        raise BridgeError("insert_text requires valid Unicode (maximum 1024 UTF-16 code units)")
+                    if "observation" in params and params["observation"] != self.obs:
+                        raise BridgeError("stale_observation")
+                    return {"state": "no_op" if not text else "submitted", "utf16_units": len(text.encode("utf-16-le")) // 2}
+                raise BridgeError(f"unexpected op {op}")
+
+        checks, degraded = verify_live({}, control=True, client_factory=MockClient)
+        self.assertFalse(degraded)
+        self.assertTrue(checks["tls_auth_and_device_info"]["passed"])
+        self.assertTrue(checks["binary_snapshot"]["passed"])
+        self.assertTrue(checks["stale_observation_guard"]["passed"])
+        self.assertTrue(checks["valid_observation_noop_guard"]["passed"])
+        self.assertTrue(checks["insert_text_boundary_reject"]["passed"])
+
+
 if __name__ == "__main__": unittest.main()
+
